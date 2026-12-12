@@ -19,6 +19,8 @@ class ModelLimits:
 
 
 def model_limits(model: str, *, project_id=None, custom: bool = False) -> ModelLimits:
+    if model.startswith("local/"):
+        return ModelLimits()
     if project_id and (custom or model.startswith("ft-")):
         deployed = DeployedModel.objects.filter(project_id=project_id, model_id=model).first()
         if deployed is not None:

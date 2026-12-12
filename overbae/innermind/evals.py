@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 
 from overbae.core.decisions import ChoiceQuestion, DecisionError, decide
 from overbae.core.llms import call_llm
-from overbae.core.model_registry import TaskType, decision_model, model_chain
+from overbae.core.model_registry import TaskType, model_chain, selected_decision_model
 from overbae.innermind import deterministic, evidence
 from overbae.innermind.metrics import REASON_BELOW, Metric
 from overbae.models import EvalMatrix, Span
@@ -71,9 +71,12 @@ def expectation_rows(span: Span) -> list[EvalMatrix]:
 
 def judges(judge_model: str = "") -> dict:
     """The models a score is made with. A run pins them when it is created."""
+    model = selected_decision_model()
+    if model.startswith("local/"):
+        return {"decision_model": model, "explanation_models": []}
     chain = model_chain(TaskType.EVAL_EXPLANATION)
     return {
-        "decision_model": decision_model().slug,
+        "decision_model": model,
         "explanation_models": list(dict.fromkeys([judge_model, *chain] if judge_model else chain)),
     }
 
@@ -205,9 +208,19 @@ class JevEvaluator(Evaluator):
         answer = result.answers["meets"]
         values = values or self.values
         score = sum(values[choice] * p for choice, p in answer.probabilities.items())
-        return Metric(expectation, score=score, verdict=answer.choice)
+        decision = None
+        if self.judges["decision_model"].startswith("local/"):
+            decision = {
+                "model": result.stats["served_model"],
+                "probabilities": answer.probabilities,
+                "confidence": answer.confidence,
+                "usage": result.stats,
+            }
+        return Metric(expectation, score=score, verdict=answer.choice, decision=decision)
 
     async def explain(self, state: dict, metric: Metric) -> str:
+        if self.judges["decision_model"].startswith("local/"):
+            return "Explanation unavailable for a local native decision."
         prompt = (
             f"An evaluator scored this {metric.score:.2f} out of 1 against its expectation.\n"
             "In one or two sentences, state the specific reason the output falls short. "

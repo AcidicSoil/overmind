@@ -17,7 +17,14 @@ from django.conf import settings
 from django.core.cache import cache
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from overbae.core.model_registry import PROVIDERS, decision_model, decision_models
+from overbae.core.errors import InputValidationError
+from overbae.core.model_registry import (
+    PROVIDERS,
+    Provider,
+    decision_model,
+    decision_models,
+    decision_provider,
+)
 from overbae.services import model_meter
 
 logger = logging.getLogger(__name__)
@@ -169,13 +176,22 @@ def reserve_capacity(account: str, tokens: int, deadline: float) -> None:
         raise DecisionError("capacity_unavailable") from exc
 
 
-def merge_stats(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+def merge_stats(
+    attempts: list[dict[str, Any]], *, preserve_unknown_tokens: bool = False
+) -> dict[str, Any]:
     costs = [item.get("response_cost") for item in attempts]
+
+    def tokens(key):
+        values = [item.get(key) for item in attempts]
+        if preserve_unknown_tokens and any(value is None for value in values):
+            return None
+        return sum(value or 0 for value in values)
+
     return {
         "response_cost": None if any(cost is None for cost in costs) else sum(costs),
         "response_ms": sum(item.get("response_ms", 0) or 0 for item in attempts),
-        "prompt_tokens": sum(item.get("prompt_tokens", 0) or 0 for item in attempts),
-        "completion_tokens": sum(item.get("completion_tokens", 0) or 0 for item in attempts),
+        "prompt_tokens": tokens("prompt_tokens"),
+        "completion_tokens": tokens("completion_tokens"),
         "cached": bool(attempts) and all(item.get("cached") for item in attempts),
         "served_model": attempts[-1].get("served_model", "") if attempts else "",
         "attempts": attempts,
@@ -214,9 +230,15 @@ def response_usage(payload: dict, elapsed: float, *, endpoint: str = "systemone"
     }
 
 
+def _require_decision_protocol(model: str) -> None:
+    if model.startswith("local/"):
+        raise DecisionError("unsupported_protocol")
+
+
 def post_request(body, *, remaining, endpoint: str = "systemone"):
     if endpoint not in _ENDPOINTS:
         raise ValueError(f"Unsupported OpenRouter endpoint: {endpoint}")
+    _require_decision_protocol(str(body.get("model") or ""))
     provider = PROVIDERS["openrouter"]
     response = httpx.post(
         f"{provider.base_url}/{endpoint}",
@@ -243,6 +265,7 @@ def post_request(body, *, remaining, endpoint: str = "systemone"):
 def request_once(body, *, endpoint: str = "systemone"):
     if endpoint not in _ENDPOINTS:
         raise ValueError(f"Unsupported OpenRouter endpoint: {endpoint}")
+    _require_decision_protocol(str(body.get("model") or ""))
     provider = PROVIDERS["openrouter"]
     if not provider.configured():
         raise DecisionError("not_configured")
@@ -326,6 +349,37 @@ def _request(body: dict, *, deadline: float, account: str) -> dict:
     raise DecisionError("provider_overloaded")
 
 
+def _local_request(body: dict, provider: Provider, *, deadline: float) -> dict:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DecisionError("provider_timeout", stats={"response_cost": None})
+    model = body["model"].removeprefix("local/")
+    try:
+        with httpx.Client(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(remaining, connect=min(remaining, 5)),
+        ) as client:
+            response = client.post(
+                f"{provider.base_url}/systemone",
+                headers={"Authorization": f"Bearer {provider.key()}"},
+                json={**body, "model": model},
+            )
+    except httpx.TimeoutException as exc:
+        raise DecisionError("provider_timeout", stats={"response_cost": None}) from exc
+    except httpx.HTTPError as exc:
+        raise DecisionError("submission_unknown", stats={"response_cost": None}) from exc
+    if not response.is_success:
+        raise DecisionError(f"provider_http_{response.status_code}", stats={"response_cost": None})
+    try:
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("model") != model:
+            raise ValueError("Local decision model identity mismatch.")
+    except ValueError as exc:
+        raise DecisionError("invalid_response", stats={"response_cost": None}) from exc
+    return {**payload, "model": body["model"], "provider": "local"}
+
+
 def decide(
     state: Any,
     questions: dict[str, ChoiceQuestion],
@@ -339,12 +393,18 @@ def decide(
     started = time.monotonic()
     allowed = {item.slug for item in decision_models()}
     model = model or decision_model().slug
-    if model not in allowed:
+    try:
+        provider = decision_provider(model)
+    except (InputValidationError, ValueError) as exc:
+        raise DecisionError("unsupported_protocol") from exc
+    local = provider.name == "local"
+    if not local and model not in allowed:
         raise DecisionError("unsupported_model")
     if not project_id:
         raise DecisionError("project_required")
     batches = question_batches(state, questions)
-    provider = PROVIDERS["openrouter"]
+    # A configured local endpoint may be replaced without changing its model name.
+    use_cache = use_cache and not local
     if not provider.configured():
         raise DecisionError("not_configured")
     account = hashlib.sha256(provider.key().encode()).hexdigest()[:24]
@@ -367,10 +427,14 @@ def decide(
         cached = payload is not None
         try:
             if payload is None:
-                payload = _request(body, deadline=deadline, account=account)
+                payload = (
+                    _local_request(body, provider, deadline=deadline)
+                    if local
+                    else _request(body, deadline=deadline, account=account)
+                )
             stats = response_usage(payload, time.monotonic() - batch_started)
             if payload.get("unreported_attempt_cost") and not cached:
-                stats = merge_stats([{"response_cost": None}, stats])
+                stats = merge_stats([{"response_cost": None}, stats], preserve_unknown_tokens=local)
             if cached:
                 stats.update(
                     response_cost=0.0,
@@ -393,12 +457,13 @@ def decide(
                 [
                     *attempts,
                     {**exc.stats, "response_ms": round((time.monotonic() - batch_started) * 1000)},
-                ]
+                ],
+                preserve_unknown_tokens=local,
             )
             stats["response_ms"] = round((time.monotonic() - started) * 1000)
             raise DecisionError(exc.reason, stats=stats, answers=answers) from exc
         except (ValueError, TypeError, ValidationError) as exc:
-            stats = merge_stats(attempts)
+            stats = merge_stats(attempts, preserve_unknown_tokens=local)
             stats["response_ms"] = round((time.monotonic() - started) * 1000)
             raise DecisionError("invalid_response", stats=stats, answers=answers) from exc
         if use_cache and not cached:
@@ -406,7 +471,7 @@ def decide(
                 cache.set(f"decision:{digest}", payload, timeout=_CACHE_SECONDS)
             except Exception:  # noqa: BLE001
                 logger.debug("Decision cache write unavailable")
-    stats = merge_stats(attempts)
+    stats = merge_stats(attempts, preserve_unknown_tokens=local)
     stats["response_ms"] = round((time.monotonic() - started) * 1000)
     logger.info("Decision usage workload=%s project=%s usage=%s", workload, project_id, stats)
     return DecisionResult(answers=answers, stats=stats)

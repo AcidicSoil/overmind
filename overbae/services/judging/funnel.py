@@ -71,6 +71,8 @@ def _model_ref_spec(maybe_id: str) -> ModelSpec | None:
 
 
 def _family_of(model_name: str) -> str:
+    if model_name.startswith("local/"):
+        return "local"
     return LLM_PROVIDER_BY_MODEL.get(model_name, "unknown")
 
 

@@ -14,7 +14,12 @@ from rest_framework.exceptions import ValidationError as SerializerValidationErr
 from agent_runtime.research_events import SDKProjection
 from agent_runtime.tool_contract import ToolArgumentsError
 from overbae.core.errors import DatasetError, InputValidationError
-from overbae.core.model_registry import openrouter_configured, openrouter_slug
+from overbae.core.model_registry import (
+    ModelProtocol,
+    openrouter_configured,
+    openrouter_slug,
+    require_model_protocol,
+)
 from overbae.models import BillingService, ResearchAgent, ResearchAssignment, ResearchEvent
 from overbae.services import (
     agent_mcp,
@@ -74,6 +79,7 @@ def bootstrap(identity):
             "assignment__context",
             "assignment__experiment_revision",
         ).get(pk=agent.pk)
+        require_model_protocol(agent.model, ModelProtocol.RESEARCH_RELAY)
         contract = conversation_contract(agent)
     if not openrouter_configured():
         raise InputValidationError("The research model provider is not configured")
@@ -299,6 +305,7 @@ def admit_model_call(identity, body):
     output = body.get("max_completion_tokens") or body.get("max_tokens") or MODEL_OUTPUT_TOKENS
     with transaction.atomic():
         agent = locked_agent(identity)
+        require_model_protocol(agent.model, ModelProtocol.RESEARCH_RELAY)
         prompt = research_continuity.tokens(json.dumps([body["messages"], body.get("tools")]))
         # Research admission has no dollar ceiling: an unpriced model reserves nothing and its
         # cost stays unknown rather than stopping the investigation.

@@ -36,6 +36,7 @@ from overbae.core.model_registry import (
     PROVIDERS,
     Provider,
     TaskType,
+    completion_provider,
     is_decision_model,
     normalize_model_name,
     openrouter_slug,
@@ -108,6 +109,11 @@ def _provider_client(provider: str | Provider) -> AsyncOpenAI:
         default_headers=provider.headers or None,
         timeout=_REQUEST_TIMEOUT,
         max_retries=_SDK_RETRIES,
+        http_client=(
+            openai.DefaultAsyncHttpxClient(follow_redirects=False, trust_env=False)
+            if provider.name == "local"
+            else None
+        ),
     )
 
 
@@ -179,6 +185,13 @@ def _split_base_url(url: str) -> tuple[str, tuple[tuple[str, str], ...]]:
 
 def _model_spec_client_and_name(spec: ModelSpec) -> tuple[AsyncOpenAI, str, str]:
     provider = (spec.provider or "").lower()
+    if spec.model_id.startswith("local/") and provider != "local":
+        raise ValueError("A local model requires the local provider.")
+    if provider == "local":
+        selected = completion_provider(spec.model_id)
+        if selected.name != "local":
+            raise ValueError("A local model requires a local/ model identifier.")
+        return _provider_client(selected), spec.model_id.removeprefix("local/"), provider
     if provider == "custom":
         if not spec.base_url:
             raise RuntimeError(f"Custom model '{spec.model_id}' requires base_url")
@@ -597,6 +610,10 @@ def call_llm(
         ]
 
     try:
+        if model_spec is None:
+            model = model or _get_default_model()
+            if model.startswith("local/"):
+                model_spec = ModelSpec(provider="local", model_id=model)
         if model_spec is not None:
             if model_spec.params:
                 request_kwargs = {**model_spec.params, **request_kwargs}
@@ -692,9 +709,14 @@ def _tool_completion_kwargs(
     model: str | None,
     max_tokens: int,
     fallback_models: list[str] | None,
+    provider: Provider,
 ) -> tuple[dict, str]:
     selected_model_name = normalize_model_name(model) if model else _get_default_model()
-    selected = openrouter_slug(selected_model_name)
+    selected = (
+        selected_model_name.removeprefix("local/")
+        if provider.name == "local"
+        else openrouter_slug(selected_model_name)
+    )
     completion_kwargs: dict = {
         "model": selected,
         "messages": messages,
@@ -703,6 +725,8 @@ def _tool_completion_kwargs(
     # An empty tools array is a 400 on some providers.
     if tools:
         completion_kwargs["tools"] = tools
+    if not provider.openrouter_extras:
+        return completion_kwargs, selected
     extra_body: dict = {"usage": {"include": True}, "provider": {"require_parameters": True}}
     reasoning_body = _reasoning_extra_body(selected_model_name, None, None)
     if reasoning_body:
@@ -771,14 +795,15 @@ def call_llm_tools(
             ),
         }
         return text, tool_calls, stats
+    provider = completion_provider(model or _get_default_model())
     completion_kwargs, selected = _tool_completion_kwargs(
-        messages, tools, model, max_tokens, fallback_models
+        messages, tools, model, max_tokens, fallback_models, provider
     )
     if tools:
         completion_kwargs["tool_choice"] = tool_choice
     try:
         response = _do_openai_completion(
-            _provider_client("openrouter"), completion_kwargs, {}, retry_deadline, max_attempts
+            _provider_client(provider), completion_kwargs, {}, retry_deadline, max_attempts
         )
     except SoftTimeLimitExceeded:
         raise
@@ -821,7 +846,10 @@ def _shown_reasoning(details) -> str:
 def _stream_client() -> OpenAI:
     """A synchronous client, shared by the worker's threads: a stream's ``on_progress``
     then runs in the caller's thread and may use the ORM."""
-    provider = PROVIDERS["openrouter"]
+    return _sync_provider_client(PROVIDERS["openrouter"])
+
+
+def _sync_provider_client(provider: Provider) -> OpenAI:
     api_key = provider.key()
     if not api_key:
         raise RuntimeError(f"{provider.key_env} is required for LLM completions")
@@ -831,6 +859,11 @@ def _stream_client() -> OpenAI:
         default_headers=provider.headers or None,
         timeout=_REQUEST_TIMEOUT,
         max_retries=_SDK_RETRIES,
+        http_client=(
+            openai.DefaultHttpxClient(follow_redirects=False, trust_env=False)
+            if provider.name == "local"
+            else None
+        ),
     )
 
 
@@ -854,8 +887,9 @@ def stream_llm_tools(
 
     Never retried: a stream that started may already be billed.
     """
+    provider = completion_provider(model or _get_default_model())
     completion_kwargs, selected = _tool_completion_kwargs(
-        messages, tools, model, max_tokens, fallback_models
+        messages, tools, model, max_tokens, fallback_models, provider
     )
     completion_kwargs |= {"stream": True, "stream_options": {"include_usage": True}}
     if tools and tool_choice:
@@ -864,8 +898,9 @@ def stream_llm_tools(
     reasoning: dict[tuple, dict] = {}
     started = time.monotonic()
     expired = threading.Event()
+    client = _stream_client() if provider.openrouter_extras else _sync_provider_client(provider)
     try:
-        with _stream_client().chat.completions.create(**completion_kwargs) as stream:
+        with client.chat.completions.create(**completion_kwargs) as stream:
             # A provider can keep the stream open with keep-alive comments and no chunk:
             # the deadline closes it from outside the wait.
             timer = threading.Timer(deadline, lambda: (expired.set(), stream.close()))
@@ -920,8 +955,10 @@ def stream_llm_tools(
     except openai.OpenAIError as exc:
         raise RuntimeError(f"Error calling LLM: {exc}") from exc
     finally:
-        if generation is not None:
+        if generation is not None and provider.openrouter_extras:
             _settle(SimpleNamespace(id=generation, usage=usage, model=served), selected)
+        if not provider.openrouter_extras:
+            client.close()
     text, tool_calls = text.strip(), [calls[index] for index in sorted(calls)]
     stats = _tool_call_stats(
         usage, served, selected, (time.monotonic() - started) * 1000, generation

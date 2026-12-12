@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
 
 from overbae.core.decisions import ChoiceAnswer, ChoiceQuestion, DecisionError, decide, merge_stats
-from overbae.core.model_registry import decision_model
+from overbae.core.model_registry import decision_model, selected_decision_model
 from overbae.services.judging import funnel
 from overbae.services.judging.funnel import JudgeOutcome
 
@@ -103,7 +103,7 @@ class DecisionPolicy(BaseModel):
     @field_validator("model")
     @classmethod
     def supported_model(cls, value):
-        if value != decision_model().slug:
+        if not value.startswith("local/") and value != decision_model().slug:
             raise ValueError(
                 "Choose a registered decision model, not a chat model or moving alias."
             )
@@ -132,7 +132,10 @@ def invoke(
     judge=None,
 ) -> JudgeOutcome:
     started = time.monotonic()
-    policy = policy or DecisionPolicy(backend="jev")
+    policy = policy or DecisionPolicy(backend="jev", model=selected_decision_model())
+    local = policy.model.startswith("local/")
+    if local and policy.backend != "jev":
+        raise DecisionError("unsupported_protocol")
     if policy.backend == "generative":
         outcome = fallback()
         outcome.stats["response_ms"] = round((time.monotonic() - started) * 1000)
@@ -190,6 +193,8 @@ def invoke(
                 judge_trace_id=uuid.uuid4().hex,
                 cached=bool(decision_stats.get("cached")),
             )
+    if local:
+        raise DecisionError(reason or "uncertain", stats=decision_stats, answers=answers)
     if independent and answers and unresolved:
         outcome = resolve_questions(state, unresolved, project_id=project_id, judge=judge)
         resolved = outcome.parsed.answers

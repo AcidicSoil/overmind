@@ -1,16 +1,19 @@
 import json
 import os
 import time
+from contextlib import contextmanager
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
 import httpx
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIStatusError, DefaultHttpxClient, OpenAI
 from pydantic_core import from_json
 
 from overbae.core.model_registry import (
+    ModelProtocol,
     TaskType,
     completion_provider,
+    require_model_protocol,
     resolve_model,
     resolve_openrouter_slug,
 )
@@ -47,6 +50,9 @@ def transient(exc):
 
 def configured_model():
     name = os.environ.get("WORKSHOP_AGENT_MODEL") or resolve_model(TaskType.WORKSHOP_AGENT)
+    require_model_protocol(name, ModelProtocol.RESPONSES)
+    if name.startswith("local/"):
+        return name
     if completion_provider().name == "openai":
         return name.removeprefix("openai/")
     return name if "/" in name else resolve_openrouter_slug(name)
@@ -147,13 +153,9 @@ class Progress:
 
 class ModelStream:
     def __init__(self, *, url=None, api_key=None, waits=WAITS):
-        provider = completion_provider()
-        self.client = OpenAI(
-            base_url=url or provider.base_url,
-            api_key=api_key or provider.key(),
-            max_retries=0,
-            timeout=httpx.Timeout(DEADLINE, connect=15),
-        )
+        self.cloud_url = url
+        self.cloud_key = api_key
+        self.cloud_client = None
         self.waits = waits
         self.task_id = None
         self.outputs = {}
@@ -162,7 +164,34 @@ class ModelStream:
         return self
 
     def __exit__(self, *args):
-        self.client.close()
+        if self.cloud_client is not None:
+            self.cloud_client.close()
+
+    @contextmanager
+    def response_client(self, model_name):
+        provider = completion_provider(model_name)
+        timeout = httpx.Timeout(DEADLINE, connect=15)
+        if provider.name == "local":
+            # Local prompts and credentials must not follow a provider redirect or proxy.
+            with OpenAI(
+                base_url=provider.base_url,
+                api_key=provider.key(),
+                max_retries=0,
+                timeout=timeout,
+                http_client=DefaultHttpxClient(
+                    follow_redirects=False, trust_env=False, timeout=timeout
+                ),
+            ) as client:
+                yield client
+            return
+        if self.cloud_client is None:
+            self.cloud_client = OpenAI(
+                base_url=self.cloud_url or provider.base_url,
+                api_key=self.cloud_key or provider.key(),
+                max_retries=0,
+                timeout=timeout,
+            )
+        yield self.cloud_client
 
     def context(self, task, items):
         if self.task_id is None:
@@ -194,19 +223,29 @@ class ModelStream:
         outright may have been billed, and leaves the request's usage unknown.
         """
         arguments = {key: value for key, value in request["arguments"].items() if key != "stream"}
+        model_name = arguments["model"]
+        require_model_protocol(model_name, ModelProtocol.RESPONSES)
+        arguments["model"] = model_name.removeprefix("local/")
         arguments.update(store=False, service_tier="default")
         # The provider writes a summary of its reasoning for display; the reasoning stays encrypted.
         arguments["reasoning"] = {**(arguments.get("reasoning") or {}), "summary": "auto"}
         arguments["input"] = self.context(task, arguments["input"])
+        expected_model = arguments["model"] if model_name.startswith("local/") else None
+        with self.response_client(model_name) as client:
+            return self.complete_attempts(
+                task, request["turn"], action, arguments, client, expected_model
+            )
+
+    def complete_attempts(self, task, turn, action, arguments, client, expected_model):
         deadlines = 0
         while True:
             number = lifecycle.count(action.pk, "attempts")
-            progress = Progress(task, request["turn"], number)
+            progress = Progress(task, turn, number)
             try:
                 if number > ATTEMPTS:
                     # Attempts are counted across coordinators: a restart cannot send without end.
                     raise UnknownResponseError("Model request attempts are exhausted")
-                result = self.attempt(task, arguments, progress)
+                result = self.attempt(task, arguments, progress, client, expected_model)
             except Exception as exc:
                 if isinstance(exc, APIStatusError):
                     lifecycle.count(action.pk, "refused")
@@ -238,7 +277,7 @@ class ModelStream:
                 return True
             time.sleep(min(0.2, remaining))
 
-    def attempt(self, task, arguments, progress):
+    def attempt(self, task, arguments, progress, client, expected_model):
         started = time.monotonic()
         events = Queue(maxsize=64)
         stopped = Event()
@@ -254,7 +293,7 @@ class ModelStream:
 
         def receive():
             try:
-                with self.client.responses.create(**arguments, stream=True) as stream:
+                with client.responses.create(**arguments, stream=True) as stream:
                     streams.append(stream)
                     for event in stream:
                         if stopped.is_set():
@@ -327,6 +366,8 @@ class ModelStream:
                     body = event["response"]
                     if body.get("status") != "completed":
                         raise ValueError("The model response did not complete.")
+                    if expected_model is not None and body.get("model") != expected_model:
+                        raise ValueError("The local Responses provider returned a different model.")
                     self.outputs.update(
                         {item["id"]: item for item in body["output"] if item.get("id")}
                     )

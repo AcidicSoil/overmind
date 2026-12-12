@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import Counter
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import timedelta
 
 from asgiref.sync import sync_to_async
@@ -215,7 +215,7 @@ class TrajectoryProcessor:
                 if outcome is None
                 else outcome >= FAIL_BELOW and not any(map(is_failing, spans)),
                 "metrics": {
-                    evaluator.name: asdict(metric)
+                    evaluator.name: metric.as_dict()
                     for evaluator, metric in zip(evaluators, metrics, strict=True)
                     if metric is not None
                 },

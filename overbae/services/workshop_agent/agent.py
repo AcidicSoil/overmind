@@ -27,6 +27,7 @@ from temporalio import activity
 from agent_runtime.observations import compact, observation
 from agent_runtime.tool_contract import nested_schema
 from overbae.core.errors import DatasetError, InputValidationError
+from overbae.core.model_registry import ModelProtocol, require_model_protocol
 from overbae.models import Cell, Dataset, DatasetPipelineRun, Project, WorkshopAction, WorkshopTask
 from overbae.services import research_telemetry, research_wakes
 from overbae.services.datasets import (
@@ -375,16 +376,37 @@ def reason(task, state, model, delegation=None):
             action, _ = lifecycle.claim(task.pk, retained.sequence, "reason", retained.arguments)
             lifecycle.record_action(action.pk, "unknown", {"error": "request_not_retained"})
             return {"unknown": True}
-    body = {
-        "model": model_stream.configured_model(),
-        "instructions": INSTRUCTIONS,
-        "input": state["items"],
-        "tools": tools(),
-        "parallel_tool_calls": False,
-        "include": ["reasoning.encrypted_content"],
-    }
-    if retained is not None:
-        body = retained.arguments["request"]
+    try:
+        # Retained reasoning and tool history must not cross from a local task to a cloud model.
+        prior_local = (
+            task.actions.filter(
+                name="reason",
+                sequence__lt=1 + turn * 2,
+                arguments__request__model__startswith="local/",
+            )
+            .order_by("sequence")
+            .values_list("arguments", flat=True)
+            .first()
+        )
+        pinned_model = prior_local["request"]["model"] if prior_local else None
+        if retained is not None:
+            body = retained.arguments["request"]
+            if pinned_model and body["model"] != pinned_model:
+                raise InputValidationError(
+                    "The retained request conflicts with the local Workshop model."
+                )
+        else:
+            body = {
+                "model": pinned_model or model_stream.configured_model(),
+                "instructions": INSTRUCTIONS,
+                "input": state["items"],
+                "tools": tools(),
+                "parallel_tool_calls": False,
+                "include": ["reasoning.encrypted_content"],
+            }
+        require_model_protocol(body["model"], ModelProtocol.RESPONSES)
+    except InputValidationError as exc:
+        return {"status": 400, "body": {"error": {"message": exc.detail}}}
     action, _ = lifecycle.claim(task.pk, 1 + turn * 2, "reason", {"turn": turn, "request": body})
     if action.state == "completed":
         return action.receipt["response"]

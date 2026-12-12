@@ -654,3 +654,17 @@ def test_the_relay_refuses_any_key_but_the_sessions_model_key(fake_llm):
     assert relay(research_runtime.token(agent)).status_code == 401
     assert relay("offline-test-key").status_code == 401
     assert not fake_llm.requests
+
+
+def test_local_pinned_research_model_is_refused_before_relay_admission(fake_llm):
+    client, agent, *_ = session()
+    agent.model = "local/Acme/Local-4B"
+    agent.save(update_fields=["model"])
+    bootstrap = client.post("/api/internal/research/bootstrap/", {}, format="json")
+    assert bootstrap.status_code == 400
+    assert "Research" in str(bootstrap.data)
+    response = relay(research_runtime.model_token(agent))
+    assert response.status_code == 400
+    assert "Research" in response.json()["error"]["message"]
+    assert not agent.actions.filter(tool="model").exists()
+    assert not fake_llm.requests

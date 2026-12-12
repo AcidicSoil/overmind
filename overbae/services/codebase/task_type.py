@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from overbae.core.llms import RETRY_DEADLINE_INTERACTIVE, call_llm
 from overbae.core.model_registry import TaskType as ModelTask
-from overbae.core.model_registry import model_chain, resolve_model
+from overbae.core.model_registry import model_chain, resolve_model, selected_decision_model
 from overbae.models import BillingService
 from overbae.services import billing_ledger, model_meter
 from overbae.services.benchmarks.taxonomy import TaskType
@@ -95,12 +95,14 @@ def classify_capability_task(capability) -> str:
         ensure_ascii=False,
     )
     context_json = json.dumps(context, sort_keys=True, ensure_ascii=False)
+    policy = decisions.DecisionPolicy(backend="jev", model=selected_decision_model())
+    local = policy.model.startswith("local/")
     digest = hashlib.sha256(
-        f"{_SYSTEM}\n{context_json}\n{decisions.DecisionPolicy(backend='jev').model_dump_json()}".encode()
+        f"{_SYSTEM}\n{context_json}\n{policy.model_dump_json()}".encode()
     ).hexdigest()
     key = f"capability-task:{capability.project_id}:{capability.id}:{digest}"
     try:
-        cached = cache.get(key)
+        cached = None if local else cache.get(key)
         if isinstance(cached, dict) and cached.get("task_type") in {*TaskType.values, "unknown"}:
             return cached["task_type"]
     except Exception:  # noqa: BLE001 — cache availability must not block recommendations
@@ -146,6 +148,7 @@ def classify_capability_task(capability) -> str:
                 project_id=str(capability.project_id),
                 workload="capability_task_classification",
                 contract="capability_task@1",
+                policy=policy,
             )
         task_type = str(outcome.parsed.task_type)
         metadata = outcome.stats.get("decision", {})
@@ -153,6 +156,8 @@ def classify_capability_task(capability) -> str:
         logger.warning("Capability task classification unavailable for %s", capability.id)
         task_type = "unknown"
 
+    if local:
+        return task_type
     try:
         cache.set(
             key,

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from overbae.core import model_registry
 from overbae.core.errors import InputValidationError
+from overbae.innermind.evals import judges
 from overbae.models import EvalSet, ExperimentAsset, Project
 from overbae.services import context_graph, research_evidence
 from overbae.services.datasets import package_contract
@@ -176,10 +177,7 @@ def definition(project, kind, specification):
             raise InputValidationError("A benchmark suite needs enabled tests")
         data["runtime"] = scoring_identity()
         data["judge_model"] = data["judge_model"] or model_registry.default_judge_model()
-        data["decision_model"] = model_registry.decision_model().slug
-        data["explanation_models"] = model_registry.model_chain(
-            model_registry.TaskType.EVAL_EXPLANATION
-        )
+        data.update(judges())
         data["aggregation"] = "mean_scored_metrics_and_rows"
     return data
 

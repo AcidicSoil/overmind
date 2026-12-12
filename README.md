@@ -88,6 +88,48 @@ The API refuses to start until every required key is set, and the error names ea
 
 Fine-tuning and serving also need the Modal workers deployed (`modal deploy overbae/modal/modal_vllm_worker.py`, `register_model.py` and `modal_sft_worker.py`; native decision models also use `modal_decision_evaluation.py` and `modal_decision_serving.py`) and a Modal secret named `overmind-inference` with the AWS keys, `INFERENCE_API_KEY` and `HF_TOKEN`.
 
+Explicit local inference routes can also be enabled without exposing arbitrary models:
+set `OVERMIND_LOCAL_LLM_URL` to an OpenAI-compatible endpoint and
+`OVERMIND_LOCAL_LLM_MODELS` to the comma-separated provider model IDs. An API
+key is optional (`OVERMIND_LOCAL_LLM_API_KEY`). Use `local/<model-id>` in
+`/api/v1/models` and `/api/v1/chat/completions`. The URL must be reachable from
+API/worker containers, not merely from the host. These routes never fall back to
+OpenRouter, even when it is configured.
+Set `OVERMIND_LOCAL_DEFAULT_MODEL` to an exact unprefixed listed ID to use
+it for default chat-completions tasks and generative judges. This does not
+change the Research runtime relay, Workshop Responses protocol or native decision routing.
+
+For a local Workshop model, explicitly set `OVERMIND_LOCAL_RESPONSES_MODELS`
+to the compatible unprefixed IDs already listed in `OVERMIND_LOCAL_LLM_MODELS`,
+and `WORKSHOP_AGENT_MODEL=local/<model-id>`. The same configured API base and
+key are used for `/responses`, not `/chat/completions`. The provider must support
+streamed Responses events, function tools, retained reasoning/history, and the
+Workshop request options; it must return the exact requested model ID. Keep the
+trusted endpoint stable for an in-progress task. A local task retains its model
+across turns and never falls back to OpenRouter. Listing a model is an operator
+assertion, not automatic compatibility detection.
+
+Native choice decisions can separately use an operator-configured System One
+API: set `OVERMIND_LOCAL_DECISION_URL` to its API base (including `/v1`),
+`OVERMIND_LOCAL_DECISION_MODELS` to exact unprefixed native decision model IDs,
+and optionally `OVERMIND_LOCAL_DECISION_API_KEY`. Internal callers of
+`overbae.core.decisions.decide` can select `model="local/<model-id>"`.
+The adapter calls `/systemone`, validates the exact model and the returned
+probability distribution, and does not redirect, retry, fall back to chat, or
+reuse results from an unpinned local endpoint. Missing usage remains unknown.
+Set `OVERMIND_LOCAL_DEFAULT_DECISION_MODEL` to an exact unprefixed decision
+model ID to select it for native capability classification, span and trajectory
+judging, and new evaluation runs and benchmark suites. New runs and suites pin
+that ID; previously pinned cloud runs are unchanged. Local uncertainty or failure
+never triggers a generative fallback; low-score explanations are omitted rather
+than sending evidence to another provider. Local score records retain the model,
+probabilities, confidence and reported usage. Local classification results are
+not cached while provider/release identity remains unpinned. The public System
+One gateway remains unchanged. Native compatibility must be established separately.
+
+API startup and training still require the cloud configuration described above.
+The Research relay remains cloud-dependent.
+
 Self-hosted login uses email and password. Keep Clerk and Stripe secrets blank.
 Data Workshop transformations are authored by your native coding agent through MCP;
 the platform stores source files, immutable cell versions and execution receipts.

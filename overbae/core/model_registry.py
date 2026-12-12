@@ -4,6 +4,9 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from urllib.parse import urlsplit
+
+from overbae.core.errors import InputValidationError
 
 
 class Vendor(StrEnum):
@@ -285,6 +288,8 @@ def pricing_slug(model_name: str) -> str | None:
     if m is not None:
         return m.slug or None
     name = normalize_model_name(model_name)
+    if name.startswith("local/"):
+        return None
     return name.removeprefix("openrouter/") if "/" in name else None
 
 
@@ -307,6 +312,8 @@ _VENDOR_PREFIXES: tuple[tuple[str, str], ...] = (
 
 def openrouter_slug(model_name: str) -> str:
     name = normalize_model_name(model_name)
+    if name.startswith("local/"):
+        raise ValueError("A local model cannot be routed through OpenRouter.")
     if name in OPENROUTER_MODEL_SLUGS:
         return OPENROUTER_MODEL_SLUGS[name]
     if "/" in name:
@@ -315,6 +322,8 @@ def openrouter_slug(model_name: str) -> str:
 
 
 def resolve_openrouter_slug(model_name: str) -> str:
+    if model_name.startswith("local/"):
+        raise ValueError("A local model cannot be routed through OpenRouter.")
     try:
         return openrouter_slug(model_name)
     except ValueError:
@@ -346,6 +355,44 @@ _INFERENCE_PREFIXES: frozenset[str] = frozenset(
 
 def is_inference_model(model_id: str) -> bool:
     return any(model_id.startswith(p) for p in _INFERENCE_PREFIXES)
+
+
+class ModelProtocol(StrEnum):
+    CHAT = "chat completions"
+    STRUCTURED_OUTPUT = "structured output"
+    TOOLS = "tool calls"
+    RESPONSES = "Workshop Responses"
+    DECISIONS = "typed decisions"
+    RESEARCH_RELAY = "Research relay"
+
+
+LOCAL_MODEL_PROTOCOLS = frozenset(
+    {
+        ModelProtocol.CHAT,
+        ModelProtocol.STRUCTURED_OUTPUT,
+        ModelProtocol.TOOLS,
+    }
+)
+
+
+def require_model_protocol(model_name: str, protocol: ModelProtocol) -> None:
+    if not model_name.startswith("local/") or protocol in LOCAL_MODEL_PROTOCOLS:
+        return
+    if protocol == ModelProtocol.DECISIONS:
+        decision_provider(model_name)
+        return
+    if protocol == ModelProtocol.RESPONSES:
+        configured = os.environ.get("OVERMIND_LOCAL_RESPONSES_MODELS", "").split(",")
+        name = model_name.removeprefix("local/")
+        if model_name in local_model_ids() and name in {value.strip() for value in configured}:
+            try:
+                completion_provider(model_name)
+            except (RuntimeError, ValueError) as exc:
+                raise InputValidationError(str(exc)) from exc
+            return
+    raise InputValidationError(
+        f"Local models do not support the {protocol.value} protocol on this deployment."
+    )
 
 
 class Role(StrEnum):
@@ -389,16 +436,21 @@ TASK_ROLES: dict[TaskType, Role] = {
 
 
 def model_chain(task: TaskType | str) -> list[str]:
+    if task not in {TaskType.RESEARCH_AGENT, TaskType.WORKSHOP_AGENT} and (
+        selected := local_default_model()
+    ):
+        return [selected]
     role = TASK_ROLES.get(task, Role.FAST)  # type: ignore[arg-type]
     return list(ROLE_CHAINS[role])
 
 
 def resolve_model(task: TaskType) -> str:
-    if not openrouter_configured():
+    chain = model_chain(task)
+    if not chain[0].startswith("local/") and not openrouter_configured():
         raise RuntimeError(
             f"No LLM API key configured for task '{task.value}'. Set OPENROUTER_API_KEY."
         )
-    return model_chain(task)[0]
+    return chain[0]
 
 
 def default_judge_model() -> str:
@@ -413,12 +465,19 @@ def decision_model() -> Model:
     return decision_models()[0]
 
 
+def selected_decision_model() -> str:
+    name = os.environ.get("OVERMIND_LOCAL_DEFAULT_DECISION_MODEL", "").strip()
+    return f"local/{name}" if name else decision_model().slug
+
+
 def is_decision_model(name: str) -> bool:
     return name.startswith(("jev-", f"{Vendor.TYPESAFE}/", f"~{Vendor.TYPESAFE}/"))
 
 
 def judge_picker_models() -> list[str]:
     default = default_judge_model()
+    if default.startswith("local/") and not openrouter_configured():
+        return [default]
     rest = [m.name for m in picker_models(Tier.FAST, Tier.BALANCED) if m.name != default]
     return [default, *rest]
 
@@ -440,9 +499,10 @@ class Provider:
     tools_reasoning_effort: str | None = None
     output_cap_param: str = "max_tokens"
     headers: dict[str, str] = field(default_factory=dict)
+    default_key: str = ""
 
     def key(self) -> str:
-        return os.environ.get(self.key_env, "")
+        return os.environ.get(self.key_env) or self.default_key
 
     def configured(self) -> bool:
         return bool(self.key())
@@ -477,10 +537,70 @@ PROVIDERS: dict[str, Provider] = {
 }
 
 
-def completion_provider() -> Provider:
-    """The provider agent and Workshop completions go to: OpenRouter, whose reported cost
-    the billing ledger charges."""
-    return PROVIDERS["openrouter"]
+def local_model_ids() -> tuple[str, ...]:
+    names = os.environ.get("OVERMIND_LOCAL_LLM_MODELS", "").split(",")
+    return tuple(dict.fromkeys(f"local/{name.strip()}" for name in names if name.strip()))
+
+
+def local_default_model() -> str | None:
+    name = os.environ.get("OVERMIND_LOCAL_DEFAULT_MODEL", "").strip()
+    if not name:
+        return None
+    selected = f"local/{name}"
+    if selected not in local_model_ids():
+        raise RuntimeError(
+            "OVERMIND_LOCAL_DEFAULT_MODEL must be listed in OVERMIND_LOCAL_LLM_MODELS."
+        )
+    completion_provider(selected)
+    return selected
+
+
+def completion_provider(model_name: str = "") -> Provider:
+    if not model_name.startswith("local/"):
+        return PROVIDERS["openrouter"]
+    url = os.environ.get("OVERMIND_LOCAL_LLM_URL", "").strip()
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.hostname == urlsplit(OPENROUTER_BASE_URL).hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise RuntimeError("Set OVERMIND_LOCAL_LLM_URL to a local OpenAI-compatible API URL.")
+    if not model_name.removeprefix("local/").strip():
+        raise ValueError("A local model identifier is required.")
+    return Provider("local", "OVERMIND_LOCAL_LLM_API_KEY", url, default_key="local")
+
+
+def decision_provider(model_name: str) -> Provider:
+    if not model_name.startswith("local/"):
+        return PROVIDERS["openrouter"]
+    name = model_name.removeprefix("local/")
+    allowed = {
+        value.strip() for value in os.environ.get("OVERMIND_LOCAL_DECISION_MODELS", "").split(",")
+    }
+    if not name or name not in allowed:
+        raise InputValidationError("Local models require an explicit typed-decision capability.")
+    url = os.environ.get("OVERMIND_LOCAL_DECISION_URL", "").strip()
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.hostname == urlsplit(OPENROUTER_BASE_URL).hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise InputValidationError(
+            "Set OVERMIND_LOCAL_DECISION_URL to a trusted System One API base URL."
+        )
+    return Provider(
+        "local", "OVERMIND_LOCAL_DECISION_API_KEY", url.rstrip("/"), default_key="local"
+    )
 
 
 def openrouter_configured() -> bool:

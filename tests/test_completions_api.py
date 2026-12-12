@@ -1190,3 +1190,57 @@ def test_application_alias_success_confirms_connection_but_failed_request_does_n
     assert call.source == "application"
     assert call.requested_model == alias
     assert call.outcome == "succeeded"
+
+
+@pytest.fixture
+def local_gateway(monkeypatch):
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", "http://local.test/v1")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_MODELS", "Acme/Local-4B")
+    monkeypatch.delenv("OVERMIND_LOCAL_LLM_API_KEY", raising=False)
+
+
+@override_settings(OPENROUTER_API_KEY="", OPENROUTER_PROXY_ENABLED=False)
+@pytest.mark.parametrize("stream", [False, True])
+def test_local_gateway_discovery_and_completion(local_gateway, fake_llm, stream):
+    user, project = _user(), _project()
+    _membership(user, project)
+    client = _jwt_client(user)
+    model = "local/Acme/Local-4B"
+    assert model in {m["id"] for m in client.get("/api/v1/models").json()["data"]}
+    response = client.post(
+        "/api/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": stream,
+            "stream_options": {"include_usage": True},
+        },
+        format="json",
+    )
+    assert response.status_code == 200
+    if stream:
+        body = drain_stream(response)
+        assert b"data: [DONE]" in body
+        assert all(c["model"] == model for c in _sse_payloads(body.decode()) if "model" in c)
+    else:
+        assert response.json()["model"] == model
+    [request] = fake_llm.requests
+    assert request.url == "http://local.test/v1/chat/completions"
+    assert request.model == "Acme/Local-4B"
+    assert "usage" not in request.body
+    assert not BillingTelemetry.objects.filter(project=project).exists()
+
+
+def test_local_gateway_rejects_unlisted_models(local_gateway, fake_llm):
+    user, project = _user(), _project()
+    _membership(user, project)
+    response = _jwt_client(user).post(
+        "/api/v1/chat/completions",
+        {
+            "model": "local/not-allowed",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        format="json",
+    )
+    assert response.status_code == 404
+    assert not fake_llm.requests

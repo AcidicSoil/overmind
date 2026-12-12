@@ -16,6 +16,7 @@ import uuid
 from itertools import chain
 from typing import Any
 
+import httpx
 import requests as _requests
 from django.conf import settings
 from django.db.models import F
@@ -40,7 +41,12 @@ from overbae.api.streaming import (
     AsyncStream,
     iter_keeping_idle_alive,
 )
-from overbae.core.model_registry import inference_models, is_inference_model
+from overbae.core.model_registry import (
+    completion_provider,
+    inference_models,
+    is_inference_model,
+    local_model_ids,
+)
 from overbae.models import (
     APIToken,
     BillingService,
@@ -342,6 +348,75 @@ def _resolve_alias(request: Request, model_id: str) -> tuple[DeployedModel | Non
     return deployed, None
 
 
+def _local_model_dict(model_id: str) -> dict:
+    return {
+        "id": model_id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "local",
+        "finetuned": False,
+    }
+
+
+def _local_error(message: str, code: int) -> Response:
+    kind = "invalid_request_error" if code in (400, 404) else "server_error"
+    if code == 429:
+        kind = "rate_limit_error"
+    return Response({"error": {"message": message, "type": kind}}, status=code)
+
+
+def _local_chat(request: Request, model_id: str, payload: dict) -> Response | StreamingHttpResponse:
+    if model_id not in local_model_ids():
+        return _local_error("Local model not found.", 404)
+    if charged_project(request) is None:
+        return _project_required_response()
+    try:
+        provider = completion_provider(model_id)
+    except (ValueError, RuntimeError):
+        return _local_error("Local model inference is not configured.", 503)
+    url = f"{provider.base_url.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {provider.key()}"}
+    payload["model"] = model_id.removeprefix("local/")
+    if payload.get("stream"):
+        include_usage = bool((request.data.get("stream_options") or {}).get("include_usage"))
+        if include_usage:
+            payload["stream_options"] = {"include_usage": True}
+
+        def event_stream():
+            try:
+                with (
+                    httpx.Client(timeout=120, trust_env=False, follow_redirects=False) as client,
+                    client.stream("POST", url, headers=headers, json=payload) as response,
+                ):
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if line:
+                            yield _with_public_model(line + "\n\n", model_id)
+            except httpx.HTTPError:
+                yield _dedicated_stream_error("Local model request failed.", "server_error")
+                yield "data: [DONE]\n\n"
+
+        return StreamingHttpResponse(
+            AsyncStream(event_stream()),
+            content_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    try:
+        with httpx.Client(timeout=120, trust_env=False, follow_redirects=False) as client:
+            response = client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPStatusError as exc:
+        code = 429 if exc.response.status_code == 429 else 502
+        return _local_error("Local model request failed.", code)
+    except (httpx.HTTPError, ValueError):
+        return _local_error("Local model request failed.", 502)
+    if not isinstance(result, dict):
+        return _local_error("Local model returned an invalid response.", 502)
+    result["model"] = model_id
+    return Response(result)
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def chat_completions(request: Request) -> Response | StreamingHttpResponse:
@@ -424,6 +499,18 @@ def chat_completions(request: Request) -> Response | StreamingHttpResponse:
     for key in ("include_reasoning", "reasoning_effort", "chat_template_kwargs"):
         if key in data:
             extra[key] = data[key]
+
+    if isinstance(model_id, str) and model_id.startswith("local/"):
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "stream": stream,
+            "temperature": temperature,
+            **extra,
+        }
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+        return _local_chat(request, model_id, payload)
 
     if str(model_id).startswith("dedicated/"):
         return _dedicated_chat(request, model_id, data, started_at)
@@ -1044,12 +1131,30 @@ def models_list(request: Request) -> Response:
         else []
     )
 
+    if status_param in ("ready", "all"):
+        for local_id in local_model_ids():
+            try:
+                completion_provider(local_id)
+            except (ValueError, RuntimeError):
+                continue
+            non_finetuned.append(_local_model_dict(local_id))
+
     return Response({"object": "list", "data": finetuned + non_finetuned})
 
 
 @api_view(["GET", "DELETE"])
 @permission_classes([IsAuthenticated])
 def model_detail(request: Request, model_id: str) -> Response:
+    if model_id.startswith("local/"):
+        if model_id not in local_model_ids():
+            return _local_error("Local model not found.", 404)
+        if request.method == "DELETE":
+            return _local_error("Local models are managed by the configured provider.", 400)
+        try:
+            completion_provider(model_id)
+        except (ValueError, RuntimeError):
+            return _local_error("Local model inference is not configured.", 503)
+        return Response(_local_model_dict(model_id))
     if is_inference_model(model_id):
         if request.method == "DELETE":
             return Response(

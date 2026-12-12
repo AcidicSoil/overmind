@@ -18,9 +18,13 @@ class Metric:
     verdict: str = ""
     reason: str = ""
     error: str = ""
+    decision: dict | None = None
 
-    def as_dict(self, row_type: str) -> dict:
-        return {"type": row_type, **asdict(self)}
+    def as_dict(self, row_type: str | None = None) -> dict:
+        data = asdict(self)
+        if self.decision is None:
+            del data["decision"]
+        return {"type": row_type, **data} if row_type is not None else data
 
 
 def mean_of(scores) -> float | None:

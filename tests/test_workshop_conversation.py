@@ -453,3 +453,174 @@ def test_cancel_between_model_completion_and_execution_settles_preparing_tools()
     assert events[-1]["message"]["status"] == "interrupted"
     conversation.settle(task, "cancelled", [])
     assert conversation.page(grant.project, task.dataset_id, after=cursor)["events"] == events
+
+
+def test_local_workshop_model_is_refused_without_sending_private_context(monkeypatch):
+    grant, task = task_fixture()
+    monkeypatch.setenv("WORKSHOP_AGENT_MODEL", "local/Acme/Local-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", "http://local.test/v1")
+    with (
+        ResponsesAPI(response()) as api,
+        model_stream.ModelStream(url=api.url, api_key="test") as model,
+    ):
+        refused = agent.reason(task, transcript(), model)
+        assert refused["status"] == 400
+        assert "Responses" in refused["body"]["error"]["message"]
+        assert not api.requests
+    assert not task.actions.filter(name="reason").exists()
+
+
+def test_retained_local_workshop_request_cannot_reach_cloud_after_config_change(monkeypatch):
+    grant, task = task_fixture()
+    monkeypatch.setenv("WORKSHOP_AGENT_MODEL", "test")
+    lifecycle.claim(
+        task.pk,
+        1,
+        "reason",
+        {
+            "turn": 0,
+            "request": {
+                "model": "local/Acme/Local-4B",
+                "input": [{"role": "user", "content": "private"}],
+            },
+        },
+    )
+    with (
+        ResponsesAPI(response()) as api,
+        model_stream.ModelStream(url=api.url, api_key="test") as model,
+    ):
+        refused = agent.reason(task, transcript(), model)
+        assert refused["status"] == 400
+        assert "Responses" in refused["body"]["error"]["message"]
+        assert not api.requests
+
+
+@pytest.fixture
+def local_responses(monkeypatch):
+    monkeypatch.setenv("WORKSHOP_AGENT_MODEL", "local/Acme/Local-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_MODELS", "Acme/Local-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_RESPONSES_MODELS", "Acme/Local-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_API_KEY", "fixture-local-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-cloud-key")
+
+
+def test_explicit_local_workshop_responses_stream_and_retain_model_identity(
+    local_responses, monkeypatch
+):
+    grant, task = task_fixture()
+    answer = response(text="Local fixture response", model="Acme/Local-4B", summary=("Inspecting",))
+    with ResponsesAPI(answer) as local:
+        monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", local.url)
+        with (
+            ResponsesAPI(response()) as cloud,
+            model_stream.ModelStream(url=cloud.url, api_key="fixture-cloud-key") as model,
+        ):
+            result = agent.reason(task, transcript(), model)
+            assert result["status"] == 200, result
+            assert result["body"] == answer
+            assert agent.reason(task, transcript(), model) == result
+            assert not cloud.requests
+        [request] = local.requests
+        assert local.paths == ["/v1/responses"]
+        assert local.authorizations == ["Bearer fixture-local-key"]
+    assert request["model"] == "Acme/Local-4B"
+    assert request["input"] == transcript()["items"]
+    assert request["stream"] is True
+    assert request["store"] is False
+    assert request["include"] == ["reasoning.encrypted_content"]
+    action = task.actions.get(name="reason")
+    assert action.arguments["request"]["model"] == "local/Acme/Local-4B"
+    assert action.receipt["response"]["body"]["model"] == "Acme/Local-4B"
+    assert action.receipt["usage_known"] is True
+    assert "fixture-local-key" not in str(action.arguments) + str(action.receipt)
+    task.refresh_from_db()
+    assert task.used_tokens == 15
+    events = conversation.page(grant.project, task.dataset_id)["events"]
+    assert any(
+        e["message"].get("text") == "Local fixture response"
+        and e["message"]["status"] == "streaming"
+        for e in events
+    )
+    assert any(
+        e["message"].get("text") == "Local fixture response"
+        and e["message"]["status"] == "completed"
+        for e in events
+    )
+    assert any(
+        e["message"].get("text") == "Inspecting" and e["message"]["role"] == "thinking"
+        for e in events
+    )
+    assert any(
+        e["message"].get("tool") == "python" and e["message"].get("code") == "print(3)"
+        for e in events
+    )
+    assert "Private provider reasoning" not in str(events)
+
+
+@pytest.mark.parametrize("failure", [404, 307, "wrong-model"])
+def test_local_responses_failure_does_not_reach_cloud(local_responses, monkeypatch, failure):
+    _, task = task_fixture()
+    with ResponsesAPI(response()) as cloud:
+        reply = (
+            (307, cloud.url + "/responses")
+            if failure == 307
+            else response(model="wrong-model")
+            if failure == "wrong-model"
+            else failure
+        )
+        with ResponsesAPI(reply) as local:
+            monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", local.url)
+            with model_stream.ModelStream(url=cloud.url, api_key="fixture-cloud-key") as model:
+                result = agent.reason(task, transcript(), model)
+            assert result["status"] != 200, result
+            assert local.paths == ["/v1/responses"]
+        assert not cloud.requests
+    action = task.actions.get(name="reason")
+    assert action.arguments["request"]["model"] == "local/Acme/Local-4B"
+    assert not action.receipt["usage_known"]
+
+
+def test_local_workshop_retains_provider_across_turns(local_responses, monkeypatch):
+    _, task = task_fixture()
+    answer = response(model="Acme/Local-4B")
+    followup = response(model="Acme/Local-4B", text="Second turn")
+    with ResponsesAPI(answer, followup) as local, ResponsesAPI(response()) as cloud:
+        monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", local.url)
+        with model_stream.ModelStream(url=cloud.url, api_key="fixture-cloud-key") as model:
+            assert agent.reason(task, transcript(), model)["body"] == answer
+        monkeypatch.setenv("WORKSHOP_AGENT_MODEL", "test")
+        items = (
+            transcript()["items"]
+            + answer["output"]
+            + [
+                {
+                    "type": "function_call_output",
+                    "call_id": answer["output"][-1]["call_id"],
+                    "output": "3",
+                }
+            ]
+        )
+        with model_stream.ModelStream(url=cloud.url, api_key="fixture-cloud-key") as model:
+            result = agent.reason(task, transcript(1, items=items), model)
+        assert result["status"] == 200, result
+        assert not cloud.requests
+        assert [r["model"] for r in local.requests] == ["Acme/Local-4B"] * 2
+        assert local.requests[1]["input"] == items
+    assert task.actions.get(sequence=3).arguments["request"]["model"] == "local/Acme/Local-4B"
+
+
+def test_explicit_cloud_workshop_model_preserves_cloud_route_with_local_config(
+    local_responses, monkeypatch
+):
+    _, task = task_fixture()
+    monkeypatch.setenv("WORKSHOP_AGENT_MODEL", "test")
+    answer = response()
+    with ResponsesAPI(response(model="Acme/Local-4B")) as local, ResponsesAPI(answer) as cloud:
+        monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", local.url)
+        with model_stream.ModelStream(url=cloud.url, api_key="fixture-cloud-key") as model:
+            result = agent.reason(task, transcript(), model)
+        assert result["body"] == answer
+        assert not local.requests
+        assert cloud.paths == ["/v1/responses"]
+        assert cloud.authorizations == ["Bearer fixture-cloud-key"]
+        assert cloud.requests[0]["model"] == "test"

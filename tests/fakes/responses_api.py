@@ -5,13 +5,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 
-def response(name="python", arguments=None, text="Inspecting the values.", summary=()):
+def response(
+    name="python", arguments=None, text="Inspecting the values.", summary=(), *, model="test"
+):
     return {
         "id": "resp_" + uuid4().hex,
         "object": "response",
         "created_at": 1,
         "status": "completed",
-        "model": "test",
+        "model": model,
         "service_tier": "default",
         "output": [
             {
@@ -53,6 +55,8 @@ class ResponsesAPI:
     def __init__(self, *replies):
         self.replies = deque(replies)
         self.requests = []
+        self.paths = []
+        self.authorizations = []
         self.received = threading.Event()
 
     def __enter__(self):
@@ -65,8 +69,18 @@ class ResponsesAPI:
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 api.requests.append(request)
+                api.paths.append(self.path)
+                api.authorizations.append(self.headers.get("Authorization"))
                 api.received.set()
                 reply = api.replies.popleft()
+                if isinstance(reply, tuple):
+                    status, location = reply
+                    self.send_response(status)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
                 if isinstance(reply, int):
                     # An HTTP status: the provider refuses before it generates anything.
                     body = json.dumps({"error": {"message": "refused", "type": "error"}}).encode()
