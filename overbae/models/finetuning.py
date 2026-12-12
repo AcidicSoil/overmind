@@ -275,6 +275,17 @@ class FinetuningJob(models.Model):
         }
 
 
+class LocalCheckpointArchive(models.Model):
+    job = models.OneToOneField(
+        FinetuningJob, on_delete=models.CASCADE, related_name="local_checkpoint_archive"
+    )
+    sha256 = models.CharField(max_length=64)
+    recipe_fingerprint = models.CharField(max_length=64)
+    # A null size is a durable publication intent, not an available download.
+    size_bytes = models.PositiveBigIntegerField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class FinetuningJobEvent(models.Model):
     """Append-only timeline entry. Epoch-level losses live in
     ``FinetuningJob.result``, not here.

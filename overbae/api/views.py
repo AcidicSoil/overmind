@@ -36,6 +36,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.response import Response
 
+from overbae.api.checkpoint_downloads import checkpoint_file
 from overbae.api.filters import (
     DeployedModelFilter,
     FinetuningJobFilter,
@@ -139,10 +140,7 @@ from overbae.services import feedback as feedback_service
 from overbae.services import native_evaluation as native_evaluation_service
 from overbae.services import otel_collector, training_agent, training_monitoring
 from overbae.services.deployment import ensure_training_deployment, retry_deployment
-from overbae.services.finetuning_checkpoints import (
-    CheckpointArchiveError,
-    get_checkpoint_download_url,
-)
+from overbae.services.finetuning_checkpoints import CheckpointArchiveError
 from overbae.services.finetuning_runs import ordered_training_runs
 from overbae.services.inference_live import live_worker_stats
 from overbae.services.inference_metrics import (
@@ -2293,7 +2291,7 @@ class DeployedModelViewSet(
                 status=status.HTTP_400_BAD_REQUEST,
             )
         try:
-            file = get_checkpoint_download_url(instance.finetuning_job)
+            file = checkpoint_file(request, instance)
         except CheckpointArchiveError:
             logger.exception("Checkpoint download failed")
             return Response(
@@ -2301,7 +2299,10 @@ class DeployedModelViewSet(
                 status=status.HTTP_502_BAD_GATEWAY,
             )
         files = [file] if file is not None else []
-        return Response(ModelCheckpointsSerializer({"files": files}).data)
+        return Response(
+            ModelCheckpointsSerializer({"files": files}).data,
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     @extend_schema(
         summary="Live serving stats (backlog / running / workers)",

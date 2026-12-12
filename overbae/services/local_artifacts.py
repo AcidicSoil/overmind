@@ -130,11 +130,16 @@ class LocalArtifactStore:
         stream.close()
         return receipt
 
-    def open_verified(self, project_id, job_id) -> BinaryIO:
+    def open_verified(
+        self, project_id, job_id, *, expected: ArtifactManifest | None = None
+    ) -> BinaryIO:
         destination = self._destination(project_id, job_id)
         if not self._exists(destination):
             raise FileNotFoundError("Artifact is not published")
-        _, stream = self._verified(destination)
+        receipt, stream = self._verified(destination)
+        if expected is not None and receipt != expected:
+            stream.close()
+            raise ArtifactIntegrityError("Artifact differs from the retained receipt")
         return stream
 
     def publish(

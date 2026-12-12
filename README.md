@@ -148,6 +148,17 @@ Keep the trusted provider endpoint stable throughout the assignment. This
 opt-in does not qualify a particular runtime or model, and does not reroute
 existing cloud agents or other Research tools that need cloud services.
 
+Local checkpoint archives may be explicitly published by the internal training
+artifact service into `OVERMIND_LOCAL_ARTIFACT_ROOT`, an absolute, persistent,
+operator-owned POSIX path accessible to both API and worker processes. Configure
+a strong non-default `DJANGO_SECRET_KEY` for signed download links. Publication
+records the job's expected digest and pinned recipe before writing bytes. The
+existing project-scoped checkpoint listing can return an expiring local download
+URL; it rechecks membership, API-key scope/revocation and the database-bound digest
+at download time. Treat links as bearer credentials, including in proxy/access
+logs. Jobs without a local archive intent retain their existing Modal/S3 path.
+Local storage does not enable local training or establish model-weight validity.
+
 API startup and training still require the cloud configuration described above.
 
 Self-hosted login uses email and password. Keep Clerk and Stripe secrets blank.

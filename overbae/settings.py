@@ -803,6 +803,9 @@ AWS_BUCKET_NAME = os.environ.get("AWS_BUCKET_NAME", "")
 AWS_ACCESS_KEY_ID = os.environ.get("AWS_ACCESS_KEY_ID", "")
 AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
 
+OVERMIND_LOCAL_ARTIFACT_ROOT = os.environ.get("OVERMIND_LOCAL_ARTIFACT_ROOT", "")
+OVERMIND_LOCAL_PREPARATION_PYTHON = os.environ.get("OVERMIND_LOCAL_PREPARATION_PYTHON", "")
+
 FINETUNING_BACKEND = os.environ.get("FINETUNING_BACKEND", "modal")
 
 # Must be `modal deploy`-ed before FINETUNING_BACKEND=modal can submit jobs.

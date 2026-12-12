@@ -6,11 +6,24 @@ Layout written by ``overbae/modal/register_model.py``'s sync_*_to_s3 Functions:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
+from pathlib import Path
+from typing import BinaryIO
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
+from django.db import transaction
+
+from overbae.models import FinetuningJob, LocalCheckpointArchive
+from overbae.services.local_artifacts import (
+    ArtifactIntegrityError,
+    ArtifactManifest,
+    LocalArtifactStore,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,3 +121,89 @@ def get_checkpoint_download_url(finetuning_job) -> dict | None:
         "size_bytes": head.get("ContentLength"),
         "download_url": url,
     }
+
+
+def _local_store() -> LocalArtifactStore:
+    root = getattr(settings, "OVERMIND_LOCAL_ARTIFACT_ROOT", "")
+    if not root or not Path(root).is_absolute():
+        raise CheckpointArchiveError("Local checkpoint storage is not configured.")
+    return LocalArtifactStore(Path(root))
+
+
+def _recipe_fingerprint(job) -> str:
+    if not isinstance(job.requested_configuration, dict):
+        raise ArtifactIntegrityError("The training job has no matching pinned recipe")
+    recipe = dict(job.requested_configuration)
+    expected = recipe.pop("fingerprint", None)
+    actual = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    if expected != actual:
+        raise ArtifactIntegrityError("The training job has no matching pinned recipe")
+    return actual
+
+
+@transaction.atomic
+def _reserve_local_archive(project_id, job_id, expected_digest, recipe_fingerprint):
+    job = FinetuningJob.objects.select_for_update().get(pk=job_id, project_id=project_id)
+    if _recipe_fingerprint(job) != recipe_fingerprint:
+        raise ArtifactIntegrityError("The checkpoint does not match the pinned training recipe")
+    archive, _ = LocalCheckpointArchive.objects.get_or_create(
+        job=job, defaults={"sha256": expected_digest, "recipe_fingerprint": recipe_fingerprint}
+    )
+    if archive.sha256 != expected_digest or archive.recipe_fingerprint != recipe_fingerprint:
+        raise ArtifactIntegrityError("The checkpoint conflicts with an existing publication intent")
+    return archive
+
+
+def publish_local_checkpoint(
+    project_id, job_id, source: BinaryIO, expected_digest: str, recipe_fingerprint: str
+):
+    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise ValueError("Expected a SHA-256 digest")
+    store = _local_store()
+    archive = _reserve_local_archive(project_id, job_id, expected_digest, recipe_fingerprint)
+    manifest = store.publish(project_id, job_id, source, expected_digest)
+    with transaction.atomic():
+        # Keep the same lock ordering as reservation and recheck identity after the disk write.
+        locked = _reserve_local_archive(project_id, job_id, expected_digest, recipe_fingerprint)
+        if locked.pk != archive.pk or (
+            locked.size_bytes is not None and locked.size_bytes != manifest.size_bytes
+        ):
+            raise ArtifactIntegrityError("The publication intent changed")
+        if locked.size_bytes is None:
+            locked.size_bytes = manifest.size_bytes
+            locked.save(update_fields=["size_bytes"])
+    return locked
+
+
+def local_checkpoint_archive(job):
+    return LocalCheckpointArchive.objects.select_related("job").filter(job=job).first()
+
+
+def _expected_local_manifest(archive) -> ArtifactManifest:
+    job = archive.job
+    if archive.size_bytes is None or _recipe_fingerprint(job) != archive.recipe_fingerprint:
+        raise ArtifactIntegrityError("The local checkpoint is not bound to the retained recipe")
+    return ArtifactManifest(
+        f"{job.project_id}/{job.pk}/checkpoint.zip", archive.size_bytes, archive.sha256
+    )
+
+
+def verified_local_manifest(archive) -> ArtifactManifest:
+    try:
+        expected = _expected_local_manifest(archive)
+        actual = _local_store().verify(archive.job.project_id, archive.job_id)
+        if actual != expected:
+            raise ArtifactIntegrityError("The local checkpoint differs from its retained receipt")
+        return expected
+    except (ArtifactIntegrityError, OSError) as exc:
+        raise CheckpointArchiveError("Local checkpoint integrity could not be verified.") from exc
+
+
+def open_local_checkpoint(archive) -> BinaryIO:
+    try:
+        expected = _expected_local_manifest(archive)
+        return _local_store().open_verified(
+            archive.job.project_id, archive.job_id, expected=expected
+        )
+    except (ArtifactIntegrityError, OSError) as exc:
+        raise CheckpointArchiveError("Local checkpoint integrity could not be verified.") from exc

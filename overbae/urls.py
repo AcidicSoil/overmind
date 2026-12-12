@@ -25,6 +25,7 @@ from overbae.api.billing import (
     StripeWebhookView,
 )
 from overbae.api.capabilities import AgentGraphView, CapabilityViewSet
+from overbae.api.checkpoint_downloads import local_checkpoint_download
 from overbae.api.completions import chat_completions, model_detail, models_list
 from overbae.api.context_graph import ContextGraphViewSet, ContextSnapshotViewSet
 from overbae.api.data_exploration import DataExplorationViewSet
@@ -268,6 +269,11 @@ urlpatterns += [
     path("api/v1/chat/completions", chat_completions, name="v1-chat-completions"),
     path("api/v1/models", models_list, name="v1-models"),
     path("api/v1/models/<path:model_id>", model_detail, name="v1-model-detail"),
+    path(
+        "api/local-checkpoint-download/",
+        local_checkpoint_download,
+        name="local-checkpoint-download",
+    ),
     path("api/", include(router.urls)),
     path("api/agent/", AgentGraphView.as_view(), name="agent-graph"),
     path("api/project-setup/", ProjectSetupView.as_view(), name="project-setup"),
