@@ -381,8 +381,13 @@ def require_model_protocol(model_name: str, protocol: ModelProtocol) -> None:
     if protocol == ModelProtocol.DECISIONS:
         decision_provider(model_name)
         return
-    if protocol == ModelProtocol.RESPONSES:
-        configured = os.environ.get("OVERMIND_LOCAL_RESPONSES_MODELS", "").split(",")
+    if protocol in {ModelProtocol.RESPONSES, ModelProtocol.RESEARCH_RELAY}:
+        capability_env = (
+            "OVERMIND_LOCAL_RESPONSES_MODELS"
+            if protocol == ModelProtocol.RESPONSES
+            else "OVERMIND_LOCAL_RESEARCH_MODELS"
+        )
+        configured = os.environ.get(capability_env, "").split(",")
         name = model_name.removeprefix("local/")
         if model_name in local_model_ids() and name in {value.strip() for value in configured}:
             try:
@@ -436,6 +441,12 @@ TASK_ROLES: dict[TaskType, Role] = {
 
 
 def model_chain(task: TaskType | str) -> list[str]:
+    if task == TaskType.RESEARCH_AGENT:
+        name = os.environ.get("OVERMIND_LOCAL_RESEARCH_MODEL", "").strip()
+        if name:
+            model = f"local/{name}"
+            require_model_protocol(model, ModelProtocol.RESEARCH_RELAY)
+            return [model]
     if task not in {TaskType.RESEARCH_AGENT, TaskType.WORKSHOP_AGENT} and (
         selected := local_default_model()
     ):
@@ -575,14 +586,15 @@ def completion_provider(model_name: str = "") -> Provider:
     return Provider("local", "OVERMIND_LOCAL_LLM_API_KEY", url, default_key="local")
 
 
+def local_decision_model_ids() -> tuple[str, ...]:
+    names = os.environ.get("OVERMIND_LOCAL_DECISION_MODELS", "").split(",")
+    return tuple(dict.fromkeys(f"local/{name.strip()}" for name in names if name.strip()))
+
+
 def decision_provider(model_name: str) -> Provider:
     if not model_name.startswith("local/"):
         return PROVIDERS["openrouter"]
-    name = model_name.removeprefix("local/")
-    allowed = {
-        value.strip() for value in os.environ.get("OVERMIND_LOCAL_DECISION_MODELS", "").split(",")
-    }
-    if not name or name not in allowed:
+    if model_name not in local_decision_model_ids():
         raise InputValidationError("Local models require an explicit typed-decision capability.")
     url = os.environ.get("OVERMIND_LOCAL_DECISION_URL", "").strip()
     parts = urlsplit(url)

@@ -89,3 +89,15 @@ The internal `decide` service accepts an explicitly configured local System One 
 ### Local judge and evaluation selection
 
 Set `OVERMIND_LOCAL_DEFAULT_DECISION_MODEL` to an explicitly allowlisted native model. New evaluation runs and suites retain that model ID; local capability classification and scoring use the native decision service without generative fallback or cloud explanations. Successful local metrics retain provider probabilities, confidence, model identity and usage. The public gateway, Research relay, real-engine validation, immutable release pinning and capacity scheduling remain open. See Task 2d for the 68-test regression run, 16-test focused recheck and 20-test cloud classification run.
+
+### Public System One gateway
+
+An authenticated project-scoped request to `/api/v1/systemone` may explicitly select a decision-allowlisted `local/<id>`. The existing native transport returns validated choice, noul and score responses with exact model identity and reported usage, without cloud fallback or cloud charges. The chat model list and training catalogue are unchanged. The loopback and cloud regression run passed 76 tests (one optional torch skip); the final gateway checks passed 12 tests. See Task 2e for exact commands. Research relay and real-provider qualification remain open.
+
+### Local Research relay
+
+New Research agents can select an explicitly allowlisted native chat model using `OVERMIND_LOCAL_RESEARCH_MODELS` and `OVERMIND_LOCAL_RESEARCH_MODEL`. Their saved model and signed session model key prevent retargeting the relay to cloud inference. The existing admission journal, leases and call limits remain authoritative. The local OpenAI SDK path checks wire model identity and stream completion, preserves reported usage, and does not dispatch cloud billing. Loopback fixtures prove the backend relay contract, not the full OpenHands runner or actual model compatibility. Endpoint/release pinning, local capacity scheduling, other Research cloud dependencies and credential-free platform startup remain open. See Task 2f.
+
+### Immutable local checkpoint storage
+
+The internal `LocalArtifactStore(root)` publishes bytes under a project/job UUID identity, verifies size and SHA-256, and opens the verified descriptor for restoration. Publication uses a private staging directory and a same-filesystem atomic rename. Twelve focused tests cover replay, competing writers, interrupted writes, malformed manifests, corruption, symlinks and project namespace separation. The store is not yet connected to training jobs or public downloads. It assumes a trusted POSIX root and trusted writers; ZIP and model-weight validity, pinned recipe identity, external authorization and actual local preparation remain separate gates. No production root has been selected.

@@ -16,6 +16,7 @@ from agent_runtime.tool_contract import ToolArgumentsError
 from overbae.core.errors import DatasetError, InputValidationError
 from overbae.core.model_registry import (
     ModelProtocol,
+    completion_provider,
     openrouter_configured,
     openrouter_slug,
     require_model_protocol,
@@ -81,15 +82,16 @@ def bootstrap(identity):
         ).get(pk=agent.pk)
         require_model_protocol(agent.model, ModelProtocol.RESEARCH_RELAY)
         contract = conversation_contract(agent)
-    if not openrouter_configured():
+    local = agent.model.startswith("local/")
+    if not local and not openrouter_configured():
         raise InputValidationError("The research model provider is not configured")
     # The runner reaches the model only through this platform, which meters every call. Its
     # key opens that relay for this session alone; the provider's key never leaves here.
     return {
         "conversation_id": str(agent.sdk_conversation_id),
-        # LiteLLM's OpenRouter provider keeps every model on chat completions, the one route
-        # the relay serves; its OpenAI provider sends a GPT-5 call with tools to /responses.
-        "model": f"openrouter/{openrouter_slug(agent.model)}",
+        # Preserve the cloud provider dialect; the runner explicitly selects chat mode.
+        # Local model IDs use the OpenAI-compatible dialect against this same relay.
+        "model": f"openai/{agent.model}" if local else f"openrouter/{openrouter_slug(agent.model)}",
         "api_key": model_token(agent),
         "base_url": f"{settings.RESEARCH_CALLBACK_URL.rstrip('/')}/model",
         "prompt": contract["prompt"],
@@ -275,7 +277,10 @@ def token(agent):
 
 
 def model_token(agent):
-    return signing.dumps(session_identity(agent), salt=MODEL_SALT)
+    identity = session_identity(agent)
+    if agent.model.startswith("local/"):
+        identity["model"] = agent.model
+    return signing.dumps(identity, salt=MODEL_SALT)
 
 
 def authenticate_model(value):
@@ -306,6 +311,10 @@ def admit_model_call(identity, body):
     with transaction.atomic():
         agent = locked_agent(identity)
         require_model_protocol(agent.model, ModelProtocol.RESEARCH_RELAY)
+        local = agent.model.startswith("local/")
+        if (local or "model" in identity) and identity.get("model") != agent.model:
+            raise InputValidationError("The research model no longer matches this session")
+        provider = completion_provider(agent.model) if local else None
         prompt = research_continuity.tokens(json.dumps([body["messages"], body.get("tools")]))
         # Research admission has no dollar ceiling: an unpriced model reserves nothing and its
         # cost stays unknown rather than stopping the investigation.
@@ -327,22 +336,25 @@ def admit_model_call(identity, body):
         research_agent.exhaust(agent)
         raise ModelCallRefusedError(action.result.get("reason") or "model_call_limit")
     request = {key: value for key, value in body.items() if key in MODEL_REQUEST}
-    request["model"] = openrouter_slug(agent.model)
+    request["model"] = agent.model.removeprefix("local/") if local else openrouter_slug(agent.model)
+    if local:
+        request.pop("reasoning", None)
     if request.get("stream"):
         request["stream_options"] = {"include_usage": True}
-    return action, request
+    return action, request, provider
 
 
 def settle_model_call(action, *, generation, usage, model, error=None):
     """Charge an answered call to its run and record it on its action. A call the provider
     never answered costs nothing; one whose cost did not arrive is priced later."""
     assignment = action.agent.assignment
-    cost = getattr(usage, "cost", None)
+    local = action.arguments["model"].startswith("local/")
+    cost = None if local else getattr(usage, "cost", None)
     tokens = {
         "prompt_tokens": getattr(usage, "prompt_tokens", None),
         "completion_tokens": getattr(usage, "completion_tokens", None),
     }
-    if generation:
+    if generation and not local:
         model_meter.settle(
             generation,
             cost,
@@ -359,7 +371,7 @@ def settle_model_call(action, *, generation, usage, model, error=None):
     research.complete(
         action,
         {"generation": generation, "model": model, **({"error": error} if error else {})},
-        state="completed" if generation else "failed",
+        state="completed" if generation and (not local or not error) else "failed",
         cost=cost,
         usage=tokens,
     )

@@ -117,6 +117,12 @@ def _provider_client(provider: str | Provider) -> AsyncOpenAI:
     )
 
 
+def local_chat_client(provider: Provider) -> AsyncOpenAI:
+    if provider.name != "local":
+        raise ValueError("A local chat client requires a local provider.")
+    return _provider_client(provider)
+
+
 def openrouter_client() -> AsyncOpenAI:
     return _provider_client("openrouter")
 

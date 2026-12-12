@@ -124,11 +124,31 @@ that ID; previously pinned cloud runs are unchanged. Local uncertainty or failur
 never triggers a generative fallback; low-score explanations are omitted rather
 than sending evidence to another provider. Local score records retain the model,
 probabilities, confidence and reported usage. Local classification results are
-not cached while provider/release identity remains unpinned. The public System
-One gateway remains unchanged. Native compatibility must be established separately.
+not cached while provider/release identity remains unpinned.
+
+Authenticated clients can also call `POST /api/v1/systemone` with
+`model: "local/<model-id>"` for a model in `OVERMIND_LOCAL_DECISION_MODELS`.
+Use the existing project-scoped API key or project header. The gateway accepts
+choice, noul and score questions, validates the native answer and exact model
+identity, preserves reported usage (unknown stays null), and does not charge
+OpenRouter credits or fall back to a different provider. The native model ID is
+selected explicitly; the chat model list and training catalogue are unchanged.
+Native compatibility must be established separately.
+
+For the Research relay, list a compatible unprefixed chat model in both
+`OVERMIND_LOCAL_LLM_MODELS` and `OVERMIND_LOCAL_RESEARCH_MODELS`, then set
+`OVERMIND_LOCAL_RESEARCH_MODEL` to that exact unprefixed ID. New Research agents
+retain the `local/` model ID. The runner receives a session-scoped relay key,
+not the provider's credentials, and uses the existing chat-completions relay.
+The provider must support streamed chat, function tools, and exact model
+identity. Local calls use the saved model, honor the Research call limit, and
+never fall back to OpenRouter. The local relay validates streamed model and
+completion identity and records reported token usage without cloud charges.
+Keep the trusted provider endpoint stable throughout the assignment. This
+opt-in does not qualify a particular runtime or model, and does not reroute
+existing cloud agents or other Research tools that need cloud services.
 
 API startup and training still require the cloud configuration described above.
-The Research relay remains cloud-dependent.
 
 Self-hosted login uses email and password. Keep Clerk and Stripe secrets blank.
 Data Workshop transformations are authored by your native coding agent through MCP;

@@ -668,3 +668,241 @@ def test_local_pinned_research_model_is_refused_before_relay_admission(fake_llm)
     assert "Research" in response.json()["error"]["message"]
     assert not agent.actions.filter(tool="model").exists()
     assert not fake_llm.requests
+
+
+@pytest.fixture
+def local_research_wire(monkeypatch):
+    calls, replies = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append(
+                (
+                    self.path,
+                    self.headers.get("Authorization"),
+                    json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                )
+            )
+            code, content_type, body, headers = replies.pop(0)
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_MODELS", "Acme/Research-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_RESEARCH_MODELS", "Acme/Research-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_RESEARCH_MODEL", "Acme/Research-4B")
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_API_KEY", "local-research-secret")
+    try:
+        yield calls, replies
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def local_completion(stream, *, model="Acme/Research-4B", usage=True, finish=True):
+    base = {"id": "local-generation", "model": model, "created": 1}
+    tokens = {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}
+    tool = {"id": "call-1", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
+    if not stream:
+        body = {
+            **base,
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Local evidence",
+                        "tool_calls": [tool],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+        if usage:
+            body["usage"] = tokens
+        return 200, "application/json", json.dumps(body).encode(), {}
+    chunks = [
+        {
+            **base,
+            "object": "chat.completion.chunk",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": "Local evidence",
+                        "tool_calls": [{"index": 0, **tool}],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+    ]
+    if finish:
+        chunks.append(
+            {
+                **base,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            }
+        )
+    if usage:
+        chunks.append({**base, "object": "chat.completion.chunk", "choices": [], "usage": tokens})
+    return (
+        200,
+        "text/event-stream",
+        (
+            "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+            + ("data: [DONE]\n\n" if finish else "")
+        ).encode(),
+        {},
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_local_research_relay_uses_pinned_model_and_native_tool_stream(
+    local_research_wire, monkeypatch, fake_llm, stream
+):
+    calls, replies = local_research_wire
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    client, agent, *_ = session()
+    assert agent.model == "local/Acme/Research-4B"
+    config = client.post("/api/internal/research/bootstrap/", {}, format="json").data
+    assert config["model"] == "openai/local/Acme/Research-4B"
+    assert config["base_url"] == "http://api.test/api/internal/research/model"
+    assert "local-research-secret" not in json.dumps(config)
+    monkeypatch.delenv("OVERMIND_LOCAL_RESEARCH_MODEL")
+    replies.append(local_completion(stream))
+    tools = [
+        {"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}
+    ]
+    response = relay(
+        config["api_key"],
+        model="openrouter/cloud-override",
+        stream=stream,
+        tools=tools,
+        provider={"order": ["cloud"]},
+    )
+    assert response.status_code == 200
+    if stream:
+        events = async_to_sync(collect)(response).decode().split("\n\n")
+        assert events[-2] == "data: [DONE]"
+        chunks = [json.loads(event.removeprefix("data: ")) for event in events[:-2]]
+        assert all(chunk["model"] == agent.model for chunk in chunks)
+        message = chunks[0]["choices"][0]["delta"]
+    else:
+        payload = json.loads(response.content)
+        assert payload["model"] == agent.model
+        message = payload["choices"][0]["message"]
+    assert message["content"] == "Local evidence"
+    assert message["tool_calls"][0]["function"]["name"] == "inspect"
+    [(path, authorization, wire)] = calls
+    assert path == "/v1/chat/completions" and authorization == "Bearer local-research-secret"
+    assert wire["model"] == "Acme/Research-4B" and wire["tools"] == tools
+    assert "provider" not in wire and "usage" not in wire
+    call = agent.actions.get(tool="model")
+    assert call.arguments["model"] == call.result["model"] == agent.model
+    assert call.state == "completed" and call.cost_usd is None
+    assert call.usage == {"prompt_tokens": 12, "completion_tokens": 3}
+    assert not BillingTelemetry.objects.filter(
+        cause_kind="research_action", cause_id=str(call.pk)
+    ).exists()
+    assert not fake_llm.requests and not fake_llm.decisions
+
+
+@pytest.mark.parametrize("fault", ["redirect", "unavailable", "wrong-model", "incomplete-stream"])
+def test_local_research_relay_fails_closed(local_research_wire, fake_llm, fault):
+    calls, replies = local_research_wire
+    client, agent, *_ = session()
+    config = client.post("/api/internal/research/bootstrap/", {}, format="json").data
+    if fault == "redirect":
+        replies.append(
+            (
+                307,
+                "application/json",
+                b"{}",
+                {"Location": "https://openrouter.ai/api/v1/chat/completions"},
+            )
+        )
+    elif fault == "unavailable":
+        replies.append((503, "application/json", b'{"error":"private-provider-error"}', {}))
+    elif fault == "wrong-model":
+        replies.append(local_completion(False, model="wrong-model"))
+    else:
+        replies.append(local_completion(True, finish=False))
+    response = relay(config["api_key"], stream=fault == "incomplete-stream")
+    if fault == "incomplete-stream":
+        events = async_to_sync(collect)(response).decode()
+        assert "data: [DONE]" not in events and '"error"' in events
+    else:
+        assert response.status_code in {502, 503}
+        assert "private-provider-error" not in response.content.decode()
+    call = agent.actions.get(tool="model")
+    assert call.state != "completed" and call.cost_usd is None
+    assert not BillingTelemetry.objects.filter(
+        cause_kind="research_action", cause_id=str(call.pk)
+    ).exists()
+    assert len(calls) == 1 and not fake_llm.requests and not fake_llm.decisions
+
+
+def test_local_research_relay_revocation_and_model_limit(
+    local_research_wire, monkeypatch, fake_llm
+):
+    calls, replies = local_research_wire
+    client, agent, *_ = session()
+    config = client.post("/api/internal/research/bootstrap/", {}, format="json").data
+    monkeypatch.delenv("OVERMIND_LOCAL_RESEARCH_MODELS")
+    assert relay(config["api_key"]).status_code == 400
+    assert not agent.actions.filter(tool="model").exists()
+    monkeypatch.setenv("OVERMIND_LOCAL_RESEARCH_MODELS", "Acme/Research-4B")
+    run = agent.assignment
+    run.specification["budget"]["max_model_calls"] = research.model_calls(run)
+    run.save(update_fields=["specification"])
+    assert relay(config["api_key"]).status_code == 429
+    agent.refresh_from_db()
+    assert agent.state == "exhausted"
+    assert not calls and not fake_llm.requests
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_local_research_relay_preserves_unknown_usage(local_research_wire, fake_llm, stream):
+    calls, replies = local_research_wire
+    client, agent, *_ = session()
+    config = client.post("/api/internal/research/bootstrap/", {}, format="json").data
+    replies.append(local_completion(stream, usage=False))
+    response = relay(config["api_key"], stream=stream)
+    assert response.status_code == 200
+    if stream:
+        assert "data: [DONE]" in async_to_sync(collect)(response).decode()
+    call = agent.actions.get(tool="model")
+    assert call.state == "completed"
+    assert call.cost_usd is None
+    assert call.usage == {"prompt_tokens": None, "completion_tokens": None}
+    assert len(calls) == 1 and not fake_llm.requests
+    assert not BillingTelemetry.objects.filter(
+        cause_kind="research_action", cause_id=str(call.pk)
+    ).exists()
+
+
+def test_local_research_key_cannot_be_retargeted_to_cloud(local_research_wire, fake_llm):
+    calls, _ = local_research_wire
+    client, agent, *_ = session()
+    config = client.post("/api/internal/research/bootstrap/", {}, format="json").data
+    agent.model = "gpt-5-mini"
+    agent.save(update_fields=["model"])
+    assert relay(config["api_key"]).status_code == 400
+    assert not calls and not fake_llm.requests
+    assert not agent.actions.filter(tool="model").exists()

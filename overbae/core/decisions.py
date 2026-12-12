@@ -349,7 +349,7 @@ def _request(body: dict, *, deadline: float, account: str) -> dict:
     raise DecisionError("provider_overloaded")
 
 
-def _local_request(body: dict, provider: Provider, *, deadline: float) -> dict:
+def request_local_systemone(body: dict, provider: Provider, *, deadline: float) -> dict:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise DecisionError("provider_timeout", stats={"response_cost": None})
@@ -428,7 +428,7 @@ def decide(
         try:
             if payload is None:
                 payload = (
-                    _local_request(body, provider, deadline=deadline)
+                    request_local_systemone(body, provider, deadline=deadline)
                     if local
                     else _request(body, deadline=deadline, account=account)
                 )

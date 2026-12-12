@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import uuid
 from contextlib import suppress
@@ -12,9 +13,23 @@ from contextlib import suppress
 import requests
 from django.conf import settings
 from django.db.models import Q
+from pydantic import ValidationError
 
+from overbae.core.decisions import (
+    ChoiceAnswer,
+    ChoiceQuestion,
+    DecisionError,
+    request_local_systemone,
+    response_usage,
+)
 from overbae.core.errors import InputValidationError
-from overbae.core.model_registry import OPENROUTER_BASE_URL, decision_models, openrouter_configured
+from overbae.core.model_registry import (
+    OPENROUTER_BASE_URL,
+    decision_models,
+    decision_provider,
+    local_decision_model_ids,
+    openrouter_configured,
+)
 from overbae.models import APIToken, DeployedModel
 from overbae.services import model_meter
 from overbae.services.decision_serving import worker
@@ -237,6 +252,104 @@ def call_deployment(
         },
         "id": str(uuid.uuid4()),
         "provider": "Overmind",
+    }
+
+
+def _probability(value) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError("Invalid decision probability.")
+    return float(value)
+
+
+def _local_answer(raw, decision: dict) -> dict:
+    kind, options = decision["kind"], decision["options"]
+    if not isinstance(raw, dict) or raw.get("type") != kind:
+        raise ValueError("Invalid decision answer type.")
+    if kind == "noul":
+        return {"type": kind, "noul": _probability(raw.get("noul"))}
+    keys = options if kind == "choice" else [str(i) for i in range(len(options))]
+    table = raw.get("probabilities")
+    if not isinstance(table, dict) or set(table) != set(keys):
+        raise ValueError("Invalid decision probability keys.")
+    probabilities = {key: _probability(table[key]) for key in keys}
+    confidence = _probability(raw.get("confidence"))
+    if kind == "choice":
+        answer = ChoiceAnswer.model_validate(raw)
+        answer.validate_question(
+            ChoiceQuestion(instructions=decision["question"], criteria={key: key for key in keys})
+        )
+        return answer.model_dump()
+    legend = dict(zip(keys, options, strict=True))
+    score = raw.get("score")
+    expected = sum(i * probabilities[key] for i, key in enumerate(keys))
+    if (
+        raw.get("legend") != legend
+        or type(score) not in (int, float)
+        or not math.isfinite(score)
+        or not math.isclose(sum(probabilities.values()), 1.0, abs_tol=0.002)
+        or not math.isclose(score, expected, abs_tol=0.002)
+    ):
+        raise ValueError("Invalid score answer.")
+    return {
+        "type": kind,
+        "score": score,
+        "confidence": confidence,
+        "legend": legend,
+        "probabilities": probabilities,
+    }
+
+
+def call_local(model: str, body: dict, names: list[str], decisions: list[dict]) -> tuple[int, dict]:
+    if model not in local_decision_model_ids():
+        return _error(404, "No local decision model matches this model.", "invalid_request")
+    try:
+        provider = decision_provider(model)
+    except (InputValidationError, ValueError):
+        return _error(503, "Local decision inference is not configured.", "server_error")
+    wire = {
+        "model": model,
+        "state": body["state"],
+        "questions": {
+            key: {
+                field: body["questions"][key][field]
+                for field in ("type", "instructions", "criteria")
+                if field in body["questions"][key]
+            }
+            for key in names
+        },
+    }
+    try:
+        payload = request_local_systemone(
+            wire, provider, deadline=time.monotonic() + _OPENROUTER_TIMEOUT
+        )
+        raw = payload.get("answers")
+        if not isinstance(raw, dict) or set(raw) != set(names):
+            raise ValueError("Invalid decision coverage.")
+        answers = {
+            name: _local_answer(raw[name], decision)
+            for name, decision in zip(names, decisions, strict=True)
+        }
+    except DecisionError as exc:
+        if exc.reason == "provider_http_429":
+            return _error(
+                429, "The local decision provider is rate-limiting requests.", "rate_limit_error"
+            )
+        return _error(502, "The local decision provider request failed.", "server_error")
+    except (ValueError, TypeError, ValidationError, OverflowError):
+        return _error(
+            502, "The local decision provider returned an invalid response.", "server_error"
+        )
+    usage = response_usage(payload, 0)
+    return 200, {
+        "model": model,
+        "answers": answers,
+        "usage": {
+            "input_tokens": usage["prompt_tokens"],
+            "output_tokens": usage["completion_tokens"],
+            "cost": usage["response_cost"],
+        },
+        "id": payload.get("id") if isinstance(payload.get("id"), str) else None,
+        "provider": "local",
     }
 
 

@@ -6,13 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import frozen_dataset
-from factories import make_matrix_row, make_project, make_user
+from factories import api_key_client, make_matrix_row, make_project, make_user
+from rest_framework.test import APIClient
 
 from overbae.core.decisions import ChoiceQuestion, DecisionError, decide
 from overbae.core.model_registry import TaskType, decision_model, model_chain
 from overbae.innermind import generation, runs
 from overbae.innermind.trajectory import PathJudgeEvaluator
-from overbae.models import EvalRun, EvalSet, Span
+from overbae.models import BillingTelemetry, EvalRun, EvalSet, Span
 from overbae.services import experiment_assets
 from overbae.services.codebase import task_type
 
@@ -348,3 +349,180 @@ def test_benchmark_suite_pins_local_decision_without_changing_cloud_explanations
     )
     assert cloud.definition["decision_model"] == decision_model().slug
     assert cloud.definition["explanation_models"] == model_chain(TaskType.EVAL_EXPLANATION)
+
+
+@pytest.fixture
+def systemone_client(db):
+    user = make_user()
+    project = make_project(member=user)
+    return api_key_client(user, project), project
+
+
+def gateway_body():
+    return {
+        "model": "local/native-fixture",
+        "state": {"evidence": "private"},
+        "questions": {
+            "q": {"type": "choice", "instructions": "Choose", "criteria": {"yes": "", "no": ""}},
+            "n": {
+                "type": "noul",
+                "instructions": "True?",
+                "criteria": {"false": "No", "true": "Yes"},
+            },
+            "s": {"type": "score", "instructions": "Grade", "criteria": ["bad", "good", "great"]},
+        },
+    }
+
+
+def gateway_answer():
+    result = payload()
+    result["answers"].update(
+        n={"type": "noul", "noul": 0.75},
+        s={
+            "type": "score",
+            "score": 1.5,
+            "confidence": 0.7,
+            "legend": {"0": "bad", "1": "good", "2": "great"},
+            "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6},
+        },
+    )
+    return result
+
+
+def test_public_native_gateway_preserves_all_answer_types_and_model(
+    decision_wire, systemone_client, fake_llm
+):
+    calls, replies, _ = decision_wire
+    client, project = systemone_client
+    result = gateway_answer()
+    replies.append((200, {**result, "private": "local-fixture-key"}))
+    response = client.post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code == 200, response.data
+    assert response.json() == {
+        **result,
+        "model": "local/native-fixture",
+        "provider": "local",
+        "usage": {"input_tokens": 12, "output_tokens": 2, "cost": None},
+    }
+    path, auth, request = calls[0]
+    assert path == "/v1/systemone"
+    assert auth == "Bearer local-fixture-key"
+    assert request == {**gateway_body(), "model": "native-fixture"}
+    assert len(calls) == 1
+    assert not fake_llm.decisions and not fake_llm.requests
+    assert not BillingTelemetry.objects.filter(project=project).exists()
+
+
+@pytest.mark.parametrize(
+    "fault, status",
+    [
+        ("model", 502),
+        ("choice", 502),
+        ("noul", 502),
+        ("score", 502),
+        ("coverage", 502),
+        ("redirect", 502),
+        ("unavailable", 502),
+        ("limited", 429),
+    ],
+)
+def test_public_native_gateway_rejects_bad_responses_without_cloud(
+    decision_wire, systemone_client, fake_llm, monkeypatch, fault, status
+):
+    calls, replies, url = decision_wire
+    client, project = systemone_client
+    monkeypatch.setenv("OPENROUTER_API_KEY", "cloud-fixture-key")
+    result = gateway_answer()
+    code = 200
+    if fault == "model":
+        result["model"] = "other"
+    elif fault == "choice":
+        result["answers"]["q"]["choice"] = "no"
+    elif fault == "noul":
+        result["answers"]["n"]["noul"] = 1.1
+    elif fault == "score":
+        result["answers"]["s"]["score"] = 0.5
+    elif fault == "coverage":
+        del result["answers"]["n"]
+    elif fault == "redirect":
+        code, result = 307, {"location": url + "/unexpected"}
+    elif fault == "unavailable":
+        code, result = 503, {"error": "private-provider-error"}
+    else:
+        code, result = 429, {}
+    replies.append((code, result))
+    response = client.post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code == status, response.data
+    assert "answers" not in response.json()
+    assert "private-provider-error" not in response.content.decode()
+    assert len(calls) == 1
+    assert not fake_llm.decisions and not fake_llm.requests
+    assert not BillingTelemetry.objects.filter(project=project).exists()
+
+
+def test_public_native_gateway_enforces_project_scope_and_allowlist(
+    decision_wire, systemone_client, fake_llm, monkeypatch
+):
+    calls, _, _ = decision_wire
+    client, _ = systemone_client
+    other = make_project()
+    response = client.post(
+        "/api/v1/systemone", gateway_body(), format="json", HTTP_X_OVERMIND_PROJECT=str(other.pk)
+    )
+    assert response.status_code == 400
+    monkeypatch.setenv("OVERMIND_LOCAL_LLM_MODELS", "native-fixture")
+    monkeypatch.delenv("OVERMIND_LOCAL_DECISION_MODELS")
+    response = client.post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code == 404
+    assert not calls and not fake_llm.decisions and not fake_llm.requests
+
+
+def test_public_native_gateway_keeps_missing_usage_unknown_and_requires_auth(
+    decision_wire, systemone_client, fake_llm, monkeypatch
+):
+    calls, replies, _ = decision_wire
+    client, project = systemone_client
+    response = APIClient().post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code in {401, 403}
+    assert not calls
+    # Self-hosted local inference does not require paid credits.
+    BillingTelemetry.objects.filter(user_id=project.owner_id).delete()
+    replies.append((200, {**gateway_answer(), "usage": {}}))
+    response = client.post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code == 200, response.data
+    assert response.json()["usage"] == {"input_tokens": None, "output_tokens": None, "cost": None}
+    assert not BillingTelemetry.objects.filter(project=project).exists()
+    monkeypatch.delenv("OVERMIND_LOCAL_DECISION_URL")
+    response = client.post("/api/v1/systemone", gateway_body(), format="json")
+    assert response.status_code == 503
+    assert len(calls) == 1
+    assert not fake_llm.decisions and not fake_llm.requests
+
+
+def test_public_cloud_systemone_still_charges_provider_cost_with_local_configured(
+    decision_wire, systemone_client, fake_llm, monkeypatch, settings
+):
+    calls, _, _ = decision_wire
+    client, project = systemone_client
+    monkeypatch.setenv("OPENROUTER_API_KEY", "cloud-fixture-key")
+    settings.OPENROUTER_API_KEY = "cloud-fixture-key"
+    fake_llm.decision_cost = 0.001
+    body = {
+        "model": decision_model().slug,
+        "state": "Evidence",
+        "questions": {
+            "q": {
+                "type": "choice",
+                "instructions": "Choose",
+                "criteria": {"yes": "Yes", "no": "No"},
+            }
+        },
+    }
+    response = client.post("/api/v1/systemone", body, format="json")
+    assert response.status_code == 200, response.data
+    assert response.json()["model"] == body["model"]
+    assert fake_llm.decisions == [body]
+    assert not calls
+    charge = BillingTelemetry.objects.get(project=project, amount__lt=0)
+    assert float(charge.amount) == -0.001
+    assert charge.user_id == project.owner_id

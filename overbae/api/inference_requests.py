@@ -147,6 +147,14 @@ class SystemOneView(APIView):
         body = request.data if isinstance(request.data, dict) else {}
         try:
             model, _state, names, decisions = systemone.parse(body)
+            if model.startswith("local/"):
+                if charged_project(request) is None:
+                    return Response(
+                        {"error": {"message": PROJECT_REQUIRED, "type": "invalid_request"}},
+                        status=400,
+                    )
+                status_code, payload = systemone.call_local(model, body, names, decisions)
+                return Response(payload, status=status_code)
             if str(model).startswith("dedicated/"):
                 return _dedicated_systemone(request, model)
             deployment = systemone.resolve(model, project_ids_for(request.user, request.auth))
