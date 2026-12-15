@@ -6,8 +6,6 @@ Layout written by ``overbae/modal/register_model.py``'s sync_*_to_s3 Functions:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import re
 from pathlib import Path
@@ -24,6 +22,7 @@ from overbae.services.local_artifacts import (
     ArtifactManifest,
     LocalArtifactStore,
 )
+from overbae.services.training_contract import verified_recipe_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -131,14 +130,10 @@ def _local_store() -> LocalArtifactStore:
 
 
 def _recipe_fingerprint(job) -> str:
-    if not isinstance(job.requested_configuration, dict):
-        raise ArtifactIntegrityError("The training job has no matching pinned recipe")
-    recipe = dict(job.requested_configuration)
-    expected = recipe.pop("fingerprint", None)
-    actual = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    if expected != actual:
-        raise ArtifactIntegrityError("The training job has no matching pinned recipe")
-    return actual
+    try:
+        return verified_recipe_fingerprint(job.requested_configuration)
+    except ValueError as exc:
+        raise ArtifactIntegrityError(str(exc)) from exc
 
 
 @transaction.atomic

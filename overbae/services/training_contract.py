@@ -104,6 +104,17 @@ def contract(cell, hyperparameters=None):
     }
 
 
+def verified_recipe_fingerprint(requested) -> str:
+    if not isinstance(requested, dict):
+        raise ValueError("The training job has no matching pinned recipe")
+    recipe = dict(requested)
+    expected = recipe.pop("fingerprint", None)
+    actual = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    if expected != actual:
+        raise ValueError("The training job has no matching pinned recipe")
+    return actual
+
+
 def selection_record(
     cell,
     *,

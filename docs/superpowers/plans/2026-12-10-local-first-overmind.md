@@ -134,9 +134,13 @@ The new archive intent table does not qualify ZIP contents or model weights, or 
 
 Operator-supplied snapshots and CPU runtime are trusted; no real model tokenizer, weight or package-byte qualification, OS-level network sandbox, crash-durable fsync protocol, native decision preparation, job-bound selection receipt or local GPU execution yet.
 
-### Task 3d: Exact job-bound row selection
+### Task 3d: Exact job-bound row selection (2026-12-14)
 
-- [ ] Share the existing train/validation split and JSONL export path; reuse `modal_shared.training_data.write_selection` and `materialize_files` to preserve selected order, duplicates, checksums and group boundaries. Bind materialization to the saved job recipe and verified preparation receipt; reject changed cells, missing/foreign rows and incompatible artifacts before publishing. Test separate validation, disabled validation and grouped split without dispatching training.
+- [x] Share the existing train/validation split, JSONL export and validation path with Modal. Reuse `modal_shared.training_data.write_selection` and `materialize_files` for exact row keys, ordering, duplicates, checksums and grouping.
+- [x] Materialize only an awaiting-launch job without a remote ID. Verify its project, saved recipe fingerprint, current train and validation cells/configuration and the retained local preparation receipt before selecting tokens. Stage privately and atomically publish a job-scoped directory containing ordered keys, tokens, split metadata and file hashes. Replays verify the same binding and file hashes; they cannot silently select a new preparation. Recheck the job under a lock before publication. No job status, dispatch or public API changes.
+- [x] Red: two missing-service failures in 92.64s; green: two passed in 21.07s. Regression: 37 passed in 27.67s across `tests/test_local_training_preparation.py`, `tests/test_training_artifact_streaming.py`, `tests/test_finetuning_checkpoints.py`, `tests/test_finetuning_split.py`, and `tests/test_finetuning_new.py::TestFinetuningMaterialisation`. Disposable PostgreSQL/Redis and a real offline synthetic CPU tokenizer; no GPU or live services.
+
+This is an internal materialization contract, not a local training provider. The preparation receipt is supplied by a trusted internal caller, and the selection receipt and files share a trusted POSIX root. The first selection uses the existing dataset split policy; the published result retains that selection rather than recalculating on replay. A future local scheduler must pin the selection receipt durably before execution, reconcile interrupted publication, and qualify actual tokenizer/model weights and reload. Do not mark Task 3 or Task 4 complete.
 
 ## Task 4: Durable CUDA execution and admission
 

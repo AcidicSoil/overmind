@@ -159,6 +159,32 @@ def _read_receipt(destination, config, object_id):
     return receipt
 
 
+def verify_local_preparation(project_id, expected: dict) -> Path:
+    """Resolve a trusted, previously retained receipt, never a caller-supplied path."""
+    from django.conf import settings
+
+    root = Path(settings.OVERMIND_LOCAL_ARTIFACT_ROOT or ".")
+    if not root.is_absolute():
+        raise ValueError("Configure absolute local storage")
+    try:
+        config = expected["config"]
+        object_id = f"{project_id}/preparations/{digest_json(config)}"
+        if expected["object_id"] != object_id or config["backend"] != "local":
+            raise ValueError("Prepared artifact does not belong to this project")
+        destination = root / object_id
+        for directory in (root, root / str(project_id), destination.parent, destination):
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError("Invalid preparation directory")
+        actual = _read_receipt(destination, config, object_id)
+        if actual != expected or not actual["report"]["ready"] or actual["report"].get("error"):
+            raise ValueError("The retained preparation is incompatible or changed")
+        if actual["files"].get("tokens.jsonl") != actual["report"]["artifact_sha256"]:
+            raise ValueError("Prepared token checksum changed")
+        return destination
+    except (OSError, KeyError, TypeError) as exc:
+        raise ValueError("Prepared artifact cannot be verified") from exc
+
+
 def prepare_local(
     project_id,
     cell_id,

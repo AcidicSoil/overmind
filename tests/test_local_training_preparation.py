@@ -167,3 +167,132 @@ def test_over_context_rows_cannot_publish_trainable_tokens(
     assert not (directory / "tokens.jsonl").exists()
     assert not (directory / "shards").exists()
     assert not (directory / "tokenizer").exists()
+
+
+def selection_job(project, cell, *, validation=None, enabled=True):
+    from overbae.models import FinetuningJob
+    from overbae.services.training_record import requested_configuration
+
+    values = {
+        "project": project,
+        "dataset": cell.dataset,
+        "cell": cell,
+        "validation_cell": validation,
+        "validation_dataset": validation.dataset if validation else None,
+        "validation_enabled": enabled,
+        "validation_split_ratio": 1 / 3,
+        "split_method": "ordered",
+        "base_model": "Qwen/Qwen3.5-9B",
+        "hyperparameters": {"context_length": 4096, "training_type": {"type": "Lora"}},
+        "eval_model_before": False,
+        "eval_model_after": False,
+    }
+    return FinetuningJob.objects.create(
+        **values,
+        status="awaiting_launch",
+        provider="modal",
+        requested_configuration=requested_configuration(values, runtime={"fixture": True}),
+    )
+
+
+def test_job_bound_selection_keeps_duplicate_rows_and_validation_groups(
+    local_config, tokenizer_snapshot, settings
+):
+    import json
+
+    from modal_shared.training_data import row_key
+    from overbae.services.local_training_preparation import prepare_local
+    from overbae.services.local_training_selection import materialize_local
+
+    project, _ = local_config
+    cell = frozen_dataset(
+        project, [TRAIN_ROWS[0], TRAIN_ROWS[1], TRAIN_ROWS[0]], contract="train"
+    ).active_cell
+    preparation = prepare_local(
+        project.pk, cell.pk, "Qwen/Qwen3.5-9B", 4096, tokenizer_dir=tokenizer_snapshot
+    )
+    assert preparation["report"]["ready"]
+    root = Path(settings.OVERMIND_LOCAL_ARTIFACT_ROOT)
+    expected = [row_key(row) for row in [TRAIN_ROWS[0], TRAIN_ROWS[1], TRAIN_ROWS[0]]]
+    for enabled in (False, True):
+        job = selection_job(project, cell, enabled=enabled)
+        receipt = materialize_local(project.pk, job.pk, preparation)
+        directory = root / receipt["object_id"]
+        train = [
+            json.loads(line)["key"] for line in (directory / "data.jsonl").read_text().splitlines()
+        ]
+        assert receipt["recipe_fingerprint"] == job.requested_configuration["fingerprint"]
+        assert directory.stat().st_mode & 0o077 == 0
+        if enabled:
+            val = [
+                json.loads(line)["key"]
+                for line in (directory / "val.jsonl").read_text().splitlines()
+            ]
+            assert set(train).isdisjoint(val)
+            assert sorted(train + val) == sorted(expected)
+            assert len(train) == 2 and len(val) == 1 or len(train) == 1 and len(val) == 2
+            assert train == [key for key in expected if key in train]
+            assert val == [key for key in expected if key in val]
+        else:
+            assert train == expected
+            assert not (directory / "val.jsonl").exists()
+        assert materialize_local(project.pk, job.pk, preparation) == receipt
+        job.refresh_from_db()
+        assert job.status == "awaiting_launch" and job.provider == "modal" and not job.remote_job_id
+        job.hyperparameters = {**job.hyperparameters, "context_length": 8192}
+        job.save(update_fields=["hyperparameters"])
+        with pytest.raises(ValueError):
+            materialize_local(project.pk, job.pk, preparation)
+        job.hyperparameters = job.requested_configuration["configuration"]["hyperparameters"]
+        job.save(update_fields=["hyperparameters"])
+        (directory / "data.jsonl").write_text("corrupt")
+        with pytest.raises(ValueError):
+            materialize_local(project.pk, job.pk, preparation)
+
+
+def test_job_bound_selection_requires_exact_preparation_and_project(
+    local_config, tokenizer_snapshot, settings
+):
+    import copy
+    import json
+
+    from modal_shared.training_data import row_key
+    from overbae.services.local_training_preparation import prepare_local
+    from overbae.services.local_training_selection import materialize_local
+
+    project, cell = local_config
+    validation = frozen_dataset(project, [TRAIN_ROWS[1]], contract="train").active_cell
+    job = selection_job(project, cell, validation=validation)
+    preparation = prepare_local(
+        project.pk,
+        cell.pk,
+        "Qwen/Qwen3.5-9B",
+        4096,
+        tokenizer_dir=tokenizer_snapshot,
+        validation_cell_id=validation.pk,
+    )
+    root = Path(settings.OVERMIND_LOCAL_ARTIFACT_ROOT)
+    other = make_project("Other project", member=make_user())
+    with pytest.raises(ValueError):
+        materialize_local(other.pk, job.pk, preparation)
+    altered = copy.deepcopy(preparation)
+    altered["report"]["rows"] += 1
+    with pytest.raises(ValueError):
+        materialize_local(project.pk, job.pk, altered)
+    wrong = selection_job(project, validation, validation=cell)
+    with pytest.raises(ValueError):
+        materialize_local(project.pk, wrong.pk, preparation)
+    receipt = materialize_local(project.pk, job.pk, preparation)
+    target = root / receipt["object_id"]
+    for name, expected in (("data", TRAIN_ROWS), ("val", [TRAIN_ROWS[1]])):
+        actual = [
+            json.loads(line)["key"] for line in (target / f"{name}.jsonl").read_text().splitlines()
+        ]
+        assert actual == [row_key(row) for row in expected]
+    (root / preparation["object_id"] / "tokens.jsonl").write_text("corruption")
+    with pytest.raises(ValueError):
+        materialize_local(project.pk, job.pk, preparation)
+    fresh = selection_job(project, cell, validation=validation)
+    with pytest.raises(ValueError):
+        materialize_local(project.pk, fresh.pk, preparation)
+    assert not (root / str(project.pk) / "selections" / str(fresh.pk)).exists()
